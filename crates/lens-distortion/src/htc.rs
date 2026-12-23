@@ -440,6 +440,25 @@ impl LensClient for HtcLens {
 		})
 	}
 
+	// One render target size is exposed for both eyes. Use the larger
+	// calibration ratio; equivalence to the DLL export must be checked on hardware.
+	fn get_enlarge_ratio(&self) -> Result<f32, Error> {
+		let [left, right] = self.eyes.each_ref().map(|eye| eye.enlarge_ratio);
+		if !left.is_finite() || !right.is_finite() || left <= 0.0 || right <= 0.0 {
+			return Err(Error::Fatal("invalid native enlarge ratio"));
+		}
+		Ok(left.max(right) as f32)
+	}
+
+	fn hidden_mesh_boundary(&self, eye: Eye) -> Result<Vec<[f32; 2]>, Error> {
+		crate::visibility_boundary_from_intrinsics(eye, &self.eyes[eye as usize].intrinsics)
+	}
+
+	fn smart_mesh_points(&self) -> Result<[Vec<[f32; 2]>; 2], Error> {
+		// The proprietary point table is not part of the native model.
+		Err(Error::Fatal("HTC Smart Mesh points require lensBackend=dll"))
+	}
+
 	fn set_config(&self, _config: Value) -> Result<(), Error> {
 		Err(Error::Fatal("HtcLens config is immutable"))
 	}
@@ -496,6 +515,18 @@ mod tests {
 				"k6": 0.0, "k7": 0.0, "k8": 0.0, "k9": 0.0, "k10": 0.0, "theta": 0.01
 			}}
 		})
+	}
+
+	#[test]
+	fn native_visibility_and_render_scale() {
+		let lens = HtcLens::from_inhouse_json(sample_config("strengthen_high_order", 0.39, 2.0)).unwrap();
+		assert_eq!(lens.get_enlarge_ratio().unwrap(), 1.12_f32);
+		for eye in [Eye::Left, Eye::Right] {
+			let boundary = lens.hidden_mesh_boundary(eye).unwrap();
+			assert_eq!(boundary.len(), 80);
+			assert!(boundary.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+		}
+		assert!(lens.smart_mesh_points().is_err());
 	}
 
 	#[test]

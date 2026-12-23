@@ -29,10 +29,12 @@ use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
 use lens_distortion::{Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient};
 use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, ETrackedDeviceProperty, ETrackedPropertyError,
-	HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
+	HmdMatrix34_t, HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
 };
 use tracing::{error, info, instrument, warn};
 use vive_hid::{Mode, SteamDevice, ViveDevice, MAX_BRIGHTNESS, MIN_BRIGHTNESS};
+use super::hidden_mesh::{triangulate_visibility, EyeVisibilityMeshes};
+use super::distortion_mesh::{build_smart_distortion_mesh, compare_smart_distortion_mesh, SmartDistortionMesh};
 
 use crate::openvr::{
 	DistortionCoordinates_t, DriverPose_t, ETrackedDeviceClass, EVREye, EVRInitError,
@@ -41,8 +43,11 @@ use crate::openvr::{
 	IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version,
 };
 
+
 const HMD_RESOLUTION: Setting<i32> = setting!("vivepro2", "resolution");
 const NOISE_CANCEL: Setting<bool> = setting!("vivepro2", "noiseCancel");
+const SMART_DISTORTION: Setting<bool> = setting!("vivepro2", "smartDistortion");
+const PROJECTION_NEGATE_Y: Setting<bool> = setting!("vivepro2", "projectionNegateY");
 const VOLUME: Setting<i32> = setting!("vivepro2", "volume");
 const MIC_MUTED: Setting<bool> = setting!("vivepro2", "micMuted");
 const VOLUME_LIMIT: Setting<bool> = setting!("vivepro2", "volumeLimit");
@@ -57,6 +62,8 @@ const PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const HEAD_TO_EYE_DEPTH_METERS: f32 = 0.015;
+type HiddenAreaMeshes = [EyeVisibilityMeshes; 2];
 
 fn map_eye(eye: EVREye) -> Eye {
 	match eye {
@@ -185,6 +192,10 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 	);
 	let mut props = vec![
 		Property::new(
+			ETrackedDeviceProperty::Prop_UserHeadToEyeDepthMeters_Float,
+			PropertyValue::Float(HEAD_TO_EYE_DEPTH_METERS),
+		),
+		Property::new(
 			ETrackedDeviceProperty::Prop_DisplayFrequency_Float,
 			PropertyValue::Float(mode.frame_rate),
 		),
@@ -266,11 +277,153 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 	set_properties(container, props);
 }
 
+fn build_hidden_area_meshes(
+	lens: &dyn LensClient,
+) -> HiddenAreaMeshes {
+	[Eye::Left, Eye::Right].map(|eye| {
+		match lens.hidden_mesh_boundary(eye) {
+			Ok(mut boundary) if !boundary.is_empty() => {
+
+				// Experimental visibility mesh expansion.
+				for point in boundary.iter_mut() {
+					let dx = point[0] - 0.5;
+					let dy = point[1] - 0.5;
+
+					let max_component = dx.abs().max(dy.abs());
+
+					if max_component > 0.0 {
+						let scale = VISIBILITY_MESH_EXPANSION
+						.min(0.5 / max_component);
+
+						point[0] = 0.5 + dx * scale;
+						point[1] = 0.5 + dy * scale;
+					}
+				}
+
+				// Generate all three visibility mesh types.
+				let meshes = triangulate_visibility(&boundary);
+
+				info!(
+					"[VISIBILITY] eye={:?}, expansion={:.3}, \
+					boundary={}, hidden_triangles={}, \
+					visible_triangles={}, line_vertices={}",
+					eye,
+					VISIBILITY_MESH_EXPANSION,
+					boundary.len(),
+					  meshes.hidden.len() / 3,
+					  meshes.visible.len() / 3,
+					  meshes.line_loop.len(),
+				);
+
+				meshes
+			}
+
+			Ok(_) => EyeVisibilityMeshes::default(),
+
+								Err(err) => {
+									warn!(
+										"Failed to generate visibility meshes: {err}"
+									);
+
+									EyeVisibilityMeshes::default()
+								}
+		}
+	})
+}
+
+		//Compiletime switches to enable/disable all three HTC-Meshtypes
+		// Keep this on, unless you want to experiment with the different meshtypes
+		const ENABLE_HIDDEN_MESH: bool = true;
+		const ENABLE_VISIBLE_MESH: bool = true;
+		const ENABLE_LINE_LOOP: bool = true;
+		// Float to increase the visible mesh area. CAUTION: Anything greater than 1.0 can and will make pixels outside the normal visible area be displayed and may distract you and decrease performance
+		const VISIBILITY_MESH_EXPANSION: f32 = 1.0;
+
+
+
+
+		fn set_hidden_area_meshes(
+			container: PropertyContainerHandle_t,
+			meshes: &HiddenAreaMeshes,
+		) {
+			use ETrackedDeviceProperty::*;
+
+			let hidden_properties = [
+				Prop_DisplayHiddenArea_Binary_Start,
+				Prop_DisplayHiddenArea_Standard_Right,
+			];
+
+			let visible_properties = [
+				Prop_DisplayHiddenArea_Inverse_Left,
+				Prop_DisplayHiddenArea_Inverse_Right,
+			];
+
+			let line_properties = [
+				Prop_DisplayHiddenArea_LineLoop_Left,
+				Prop_DisplayHiddenArea_LineLoop_Right,
+			];
+
+			let mut props = Vec::with_capacity(6);
+
+			for (eye, mesh) in meshes.iter().enumerate() {
+				let entries = [
+					(
+						ENABLE_HIDDEN_MESH,
+						hidden_properties[eye],
+						"hidden",
+						&mesh.hidden,
+					),
+					(
+						ENABLE_VISIBLE_MESH,
+						visible_properties[eye],
+						"visible",
+						&mesh.visible,
+					),
+					(
+						ENABLE_LINE_LOOP,
+						line_properties[eye],
+						"line_loop",
+						&mesh.line_loop,
+					),
+				];
+
+				for (enabled, property, kind, vertices) in entries {
+					if !enabled || vertices.is_empty() {
+						continue;
+					}
+
+					info!(
+						"[VISIBILITY] Registering: \
+						eye={}, type={}, property={}, \
+						vertices={}, bytes={}",
+						eye,
+						kind,
+						property as u32,
+						vertices.len(),
+												vertices.len() * 8,
+					);
+
+					props.push(Property::new(
+						property,
+						PropertyValue::HiddenAreaMesh(
+							vertices.clone(),
+						),
+					));
+				}
+			}
+
+			if !props.is_empty() {
+				set_properties(container, props);
+			}
+		}
 #[impl_vtables(IVRDisplayComponent)]
 struct HmdDisplay {
 	lens: Rc<dyn LensClient>,
 	mode: Mode,
 	projections: [LeftRightTopBottom; 2],
+	smart_mesh: Option<SmartDistortionMesh>,
+	projection_negate_y: bool,
+	render_size: (u32, u32),
 	inverse: bool,
 }
 
@@ -297,7 +450,7 @@ unsafe extern "C" fn compute_distortion_cpp(
 	pResult
 }
 
-fn make_hmd_display(lens: Rc<dyn LensClient>, mode: Mode) -> WithVtables<HmdDisplay> {
+fn make_hmd_display(lens: Rc<dyn LensClient>, mode: Mode, smart_mesh: Option<SmartDistortionMesh>, render_size: (u32, u32)) -> WithVtables<HmdDisplay> {
 	let projections = [Eye::Left, Eye::Right].map(|eye| {
 		lens.project(eye).unwrap_or_else(|err| {
 			error!("failed to query lens projection: {err}");
@@ -306,24 +459,30 @@ fn make_hmd_display(lens: Rc<dyn LensClient>, mode: Mode) -> WithVtables<HmdDisp
 				.expect("stub projection never fails")
 		})
 	});
-	let inverse = projections[0].top > projections[0].bottom;
+	let inverse = lens.matrix_needs_inversion().unwrap_or_else(|err| {
+		warn!("failed to query matrix orientation: {err}; using cached projection");
+		projections[0].top > projections[0].bottom
+	});
 	WithVtables::new(HmdDisplay {
 		lens,
 		mode,
 		projections,
 		inverse,
+		smart_mesh,
+		projection_negate_y: PROJECTION_NEGATE_Y.get(),
+		render_size,
 	})
 }
 
 #[cfg(not(windows))]
-fn create_display(lens: Rc<dyn LensClient>, mode: Mode) -> *mut c_void {
-	let display = Box::leak(Box::new(make_hmd_display(lens, mode)));
+fn create_display(lens: Rc<dyn LensClient>, mode: Mode, smart_mesh: Option<SmartDistortionMesh>, render_size: (u32, u32)) -> *mut c_void {
+	let display = Box::leak(Box::new(make_hmd_display(lens, mode, smart_mesh, render_size)));
 	VtableRef::into_raw_mut(HasVtable::<IVRDisplayComponentVtable>::get_mut(display)) as *mut c_void
 }
 
 #[cfg(windows)]
-fn create_display(lens: Rc<dyn LensClient>, mode: Mode) -> *mut c_void {
-	let display = Box::leak(Box::new(make_hmd_display(lens, mode)));
+fn create_display(lens: Rc<dyn LensClient>, mode: Mode, smart_mesh: Option<SmartDistortionMesh>, render_size: (u32, u32)) -> *mut c_void {
+	let display = Box::leak(Box::new(make_hmd_display(lens, mode, smart_mesh, render_size)));
 	let generated = &IVRDisplayComponentVtableForHmdDisplay;
 	let table = Box::leak(Box::new(IVRDisplayComponentVtable {
 		GetWindowBounds: generated.GetWindowBounds,
@@ -357,12 +516,16 @@ fn set_window_bounds(
 	}
 }
 
-fn set_recommended_render_target_size(mode: Mode, pnWidth: *mut u32, pnHeight: *mut u32) {
-	let Mode { width, height, .. } = mode;
-	unsafe {
-		*pnWidth = width / 2;
-		*pnHeight = height;
-	}
+fn recommended_render_size(lens: &dyn LensClient, mode: Mode) -> (u32, u32) {
+	let scale = match lens.get_enlarge_ratio() {
+		Ok(v) if v.is_finite() && v > 0.0 => v,
+		Ok(v) => { warn!("Invalid LDC enlarge ratio: {v}"); 1.0 }
+		Err(err) => { warn!("Failed to get LDC enlarge ratio: {err}"); 1.0 }
+	};
+	let width = (((mode.width / 2) as f32 * scale) as u32 & !1).max(2);
+	let height = ((mode.height as f32 * scale) as u32 & !1).max(2);
+	info!("Recommended render target: {width}x{height}, enlarge_ratio={scale}");
+	(width, height)
 }
 
 fn set_eye_output_viewport(
@@ -401,8 +564,12 @@ impl IVRDisplayComponent for HmdDisplay {
 	}
 
 	fn GetRecommendedRenderTargetSize(&self, pnWidth: *mut u32, pnHeight: *mut u32) {
-		set_recommended_render_target_size(self.mode, pnWidth, pnHeight);
+		unsafe {
+			*pnWidth = self.render_size.0;
+			*pnHeight = self.render_size.1;
+		}
 	}
+
 
 	#[instrument(skip(self))]
 	fn GetEyeOutputViewport(
@@ -429,37 +596,44 @@ impl IVRDisplayComponent for HmdDisplay {
 		unsafe {
 			*pfLeft = result.left;
 			*pfRight = result.right;
-			if self.inverse {
+			if self.inverse && self.projection_negate_y {
+				*pfTop = -result.top;
+				*pfBottom = -result.bottom;
+			} else if self.inverse {
 				*pfTop = result.bottom;
 				*pfBottom = result.top;
 			} else {
 				*pfTop = result.top;
 				*pfBottom = result.bottom;
 			}
+			info!("[LDC-DIAG] {eEye:?} SteamVR LRTB: [{:.9}, {:.9}, {:.9}, {:.9}], matrix_needs_inversion={}, projectionNegateY={}",
+				*pfLeft, *pfRight, *pfTop, *pfBottom, self.inverse, self.projection_negate_y);
 		}
 	}
 
 	#[instrument(skip(self))]
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
-		let distort = |lens: &dyn LensClient| -> Result<DistortionCoordinates_t> {
-			let result = lens.distort(
-				map_eye(eEye),
-				[fU, if self.inverse { 1.0 - fV } else { fV }],
-			)?;
-			Ok(DistortionCoordinates_t {
-				rfRed: result.red,
-				rfGreen: result.green,
-				rfBlue: result.blue,
-			})
+		let eye = map_eye(eEye);
+		let uv = [fU, if self.inverse { 1.0 - fV } else { fV }];
+		let result = match self.smart_mesh.as_ref().and_then(|mesh| mesh.interpolate(eye, uv)) {
+			Some(result) => Ok(result),
+			None => self.lens.distort(eye, uv),
 		};
-		match distort(&*self.lens) {
-			Ok(v) => v,
+		match result {
+			Ok(result) => {
+				if fU == 0.5 && fV == 0.5 {
+					info!("[LDC-SAMPLE] eye={eEye:?}, input={uv:?}, red={:?}, green={:?}, blue={:?}",
+						result.red, result.green, result.blue);
+				}
+				DistortionCoordinates_t { rfRed: result.red, rfGreen: result.green, rfBlue: result.blue }
+			}
 			Err(err) => {
-				error!("failed: {}", err);
-				distort(&StubClient).expect("stub distortion never fails")
+				error!("failed: {err}");
+				DistortionCoordinates_t { rfRed: uv, rfGreen: uv, rfBlue: uv }
 			}
 		}
 	}
+
 
 	fn ComputeInverseDistortion(
 		&self,
@@ -482,25 +656,77 @@ pub struct HmdDriver {
 	direct_mode_009: OnceLock<usize>,
 	mode: Mode,
 	status_updater_stop: Arc<AtomicBool>,
+	hidden_area_meshes: HiddenAreaMeshes,
+	render_size: (u32, u32),
 	status_updater_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
+fn update_eye_to_head(
+	device_index: u32,
+	ipd_meters: f32,
+) -> Result<()> {
+	let host: &VtableRef<IVRServerDriverHostVtable> =
+	get_interface(IVRServerDriverHost_Version)?;
+
+	//Experimental calculation based on measurements, that htc adds 0,4mm to the IPD
+	// const HTC_IPD_OFFSET_M: f32 = 0.0004;
+	// let half_ipd = (ipd_meters + HTC_IPD_OFFSET_M) * 0.5;
+	//Experimental calculation 2 with rounding to the next full mm
+	// let half_ipd = (ipd_meters * 1000.0).round() / 2000.0;
+	//original calculation based on pure dynamic ipd
+	let half_ipd = ipd_meters * 0.5;
+	let depth = HEAD_TO_EYE_DEPTH_METERS;
+
+	let left = HmdMatrix34_t {
+		m: [
+			[1.0, 0.0, 0.0],
+			[-half_ipd, 0.0, 1.0],
+			[0.0, 0.0, 0.0],
+			[0.0, 1.0, depth],
+		],
+	};
+
+	let right = HmdMatrix34_t {
+		m: [
+			[1.0, 0.0, 0.0],
+			[half_ipd, 0.0, 1.0],
+			[0.0, 0.0, 0.0],
+			[0.0, 1.0, depth],
+		],
+	};
+
+	host.SetDisplayEyeToHead(
+		device_index,
+		&left,
+		&right,
+	);
+
+	info!(
+		"[IPD-SYNC] Eye-to-Head submitted: \
+		device={}, IPD={:.3}mm, \
+		left_x={:.9}m, right_x={:.9}m, \
+		depth={:.9}m",
+		device_index,
+		ipd_meters * 1000.0,
+		-half_ipd,
+		half_ipd,
+		depth,
+	);
+
+	Ok(())
+}
+
+
 
 fn run_status_updater(
 	container: PropertyContainerHandle_t,
 	mut input: HmdInput,
 	mode: Mode,
 	device_index: u32,
+	render_size: (u32, u32),
 	stop: &AtomicBool,
 ) -> Result<()> {
 	let mut vive = ViveDevice::open_first()?;
 	vive.set_status_polling(true)?;
-	// let (overlay, overlay_ipd) = mpsc::channel();
-	// if let Err(err) = thread::Builder::new()
-	// 	.name("vive-ipd-overlay".to_owned())
-	// 	.spawn(move || run_ipd_overlay(overlay_ipd))
-	// {
-	// 	warn!("failed to spawn ipd overlay: {err}");
-	// }
 	let mut audio_keys = HmdAudioKeys::default();
 	let mut last_ipd = 0;
 	let mut last_status = Instant::now();
@@ -555,20 +781,31 @@ fn run_status_updater(
 					MIC_MUTED.set(muted);
 				}
 				if status.ipd != 0 && status.ipd != last_ipd {
-					// let initial = last_ipd == 0;
-					last_ipd = status.ipd;
-					info!("ipd changed: {}m", status.ipd_meters());
+
+					let ipd_meters = status.ipd_meters();
+
+					info!("ipd changed: {}m", ipd_meters);
+
+					// Update the reported physical IPD.
 					set_properties(
 						container,
-						vec![Property::new(
-							ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
-							PropertyValue::Float(status.ipd_meters()),
-						)],
+					vec![Property::new(
+						ETrackedDeviceProperty::Prop_UserIpdMeters_Float,
+						PropertyValue::Float(ipd_meters),
+					)],
 					);
-					// if !initial {
-					// 	let _ = overlay.send(status.ipd_meters());
-					// }
+					// Keep the actual stereoscopic eye geometry in sync.
+					if let Err(err) = update_eye_to_head(
+						device_index,
+						ipd_meters,
+					) {
+						warn!("[IPD-SYNC] Eye-to-Head update failed: {err}");
+					} else {
+						last_ipd = status.ipd;
+					}
 				}
+
+
 			}
 			Ok(None) if last_status.elapsed() > STATUS_TIMEOUT => {
 				warn!("no hmd status reports, re-enabling polling");
@@ -597,7 +834,9 @@ fn run_status_updater(
 				// values, idempotent.
 				set_hmd_properties(container, mode);
 				// Bridge is back and reporting; nudge the compositor to re-modeset.
-				nudge_compositor_remodeset(device_index, mode);
+				nudge_compositor_remodeset(device_index, render_size);
+				last_ipd = 0;
+				last_sound_boost = SOUND_BOOST.get();
 				last_status = Instant::now();
 				last_brightness = brightness_from_gain(ANALOG_GAIN.get());
 				last_nc = NOISE_CANCEL.get();
@@ -697,7 +936,7 @@ fn wait_for_reconnect(vive: &mut ViveDevice, mode: Mode, stop: &AtomicBool) -> b
 /// re-evaluate and re-create its display. Empirically a no-op (confirmed
 /// 2026-12-20): the compositor ignores it and never re-runs `Creating nvapi
 /// display`. Kept as a hook in case a push-based re-modeset lever is found.
-fn nudge_compositor_remodeset(device_index: u32, mode: Mode) {
+fn nudge_compositor_remodeset(device_index: u32, render_size: (u32, u32)) {
 	let host = match get_interface::<IVRServerDriverHostVtable>(IVRServerDriverHost_Version) {
 		Ok(host) => host,
 		Err(err) => {
@@ -706,7 +945,7 @@ fn nudge_compositor_remodeset(device_index: u32, mode: Mode) {
 		}
 	};
 	// Per-eye render-target size, matching IVRDisplayComponent::GetRecommendedRenderTargetSize.
-	let (width, height) = (mode.width / 2, mode.height);
+	let (width, height) = render_size;
 	info!(
 		"remodeset nudge: SetRecommendedRenderTargetSize(device {device_index}, {width}x{height})"
 	);
@@ -723,6 +962,8 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		let container = PROPERTIES.TrackedDeviceToPropertyContainer(unObjectId);
 		log_hmd_timing_properties(container, "before set_hmd_properties");
 		set_hmd_properties(container, self.mode);
+		// New custom Hidden Area Mesh.
+		set_hidden_area_meshes(container, &self.hidden_area_meshes);
 		log_hmd_timing_properties(container, "after set_hmd_properties");
 		if let Err(err) = ViveDevice::open_first().and_then(|vive| vive.set_panel_ready()) {
 			warn!("failed to enable hmd panel: {err}");
@@ -731,12 +972,13 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		self.status_updater_stop.store(false, Ordering::Relaxed);
 		let stop = self.status_updater_stop.clone();
 		let mode = self.mode;
+		let render_size = self.render_size;
 		let device_index = unObjectId;
 		match thread::Builder::new()
 			.name("vive-status".to_owned())
 			.spawn(move || {
 				if let Err(err) = HmdInput::new(container).and_then(|input| {
-					run_status_updater(container, input, mode, device_index, &stop)
+					run_status_updater(container, input, mode, device_index, render_size, &stop)
 				}) {
 					error!("status updater failed: {err}");
 				}
@@ -823,6 +1065,8 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 struct PreparedHmd {
 	display: *mut c_void,
 	mode: Mode,
+	hidden_area_meshes: HiddenAreaMeshes,
+	render_size: (u32, u32),
 }
 unsafe impl Send for PreparedHmd {}
 unsafe impl Sync for PreparedHmd {}
@@ -847,6 +1091,8 @@ fn wrap_hmd(
 		direct_mode_009: OnceLock::new(),
 		mode: prepared.mode,
 		status_updater_stop: Default::default(),
+		hidden_area_meshes: prepared.hidden_area_meshes.clone(),
+		render_size: prepared.render_size,
 		status_updater_thread: Default::default(),
 	})));
 	Ok(HasVtable::<ITrackedDeviceServerDriverVtable>::get(hmd))
@@ -912,6 +1158,16 @@ pub fn prepare_hmd() -> Result<()> {
 		vive.set_brightness(brightness)?;
 	}
 
+	info!(
+		"[LDC-DIAG] Display mode: id={}, panel={}x{}, per-eye={}x{}, refresh={}Hz",
+			mode.id,
+			mode.width,
+			mode.height,
+			mode.width / 2,
+			mode.height,
+			mode.frame_rate,
+	);
+
 	let vive_config = vive.read_config()?;
 
 	let lens_json = vive_config.inhouse_lens_correction.clone();
@@ -942,9 +1198,40 @@ pub fn prepare_hmd() -> Result<()> {
 			})
 	});
 
-	let display = create_display(lens, mode);
+	let smart_mesh = if SMART_DISTORTION.get() {
+		match lens.smart_mesh_points() {
+			Ok(points) => match build_smart_distortion_mesh(lens.as_ref(), &points) {
+				Ok(mesh) => {
+					info!("HTC Smart Mesh built: vertices={}, triangles={}", mesh.vertices.len(), mesh.indices.len() / 3);
+					if let Err(err) = compare_smart_distortion_mesh(lens.as_ref(), &mesh) {
+						warn!("Smart Mesh compare failed: {err}");
+					}
+					for (eye, samples) in points.iter().enumerate() {
+						use std::fmt::Write as _;
+						let mut csv = String::from("u,v\n");
+						for p in samples {
+							let _ = writeln!(&mut csv, "{:.9},{:.9}", p[0], p[1]);
+						}
+						let filename = std::env::temp_dir().join(format!("vp2_smart_mesh_eye{eye}.csv"));
+						if let Err(err) = std::fs::write(&filename, csv) {
+							warn!("Smart Mesh export failed: {err}");
+						}
+					}
+					Some(mesh)
+				}
+				Err(err) => { warn!("Smart Mesh build failed: {err}"); None }
+			},
+			Err(err) => { warn!("Smart Mesh unavailable: {err}; using exact distortion"); None }
+		}
+	} else {
+		None
+	};
+	let hidden_area_meshes = build_hidden_area_meshes(lens.as_ref());
+	let render_size = recommended_render_size(lens.as_ref(), mode);
+	info!("HTC Smart Distortion active: {}", smart_mesh.is_some());
+	let display = create_display(lens, mode, smart_mesh, render_size);
 	PREPARED_HMD
-		.set(PreparedHmd { display, mode })
+		.set(PreparedHmd { display, mode, hidden_area_meshes, render_size })
 		.map_err(|_| Error::Internal("hmd is already prepared"))?;
 
 	hook_tracked_device_added(tracked_device_added)

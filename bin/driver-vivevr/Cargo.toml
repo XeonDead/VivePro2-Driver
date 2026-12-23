@@ -12,6 +12,7 @@ tracing = "0.1.40"
 tracing-subscriber = "0.3.17"
 
 cppvtbl = "0.2.1"
+delaunator = "1.0"
 real_c_string = "1.0.1"
 
 valve-pm = { path = "../../crates/valve-pm" }

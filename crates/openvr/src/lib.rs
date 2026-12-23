@@ -347,6 +347,13 @@ pub enum ETrackedDeviceProperty {
 	Prop_NamedIconPathDeviceAlertLow_String = 5008,
 	Prop_NamedIconPathDeviceStandbyAlert_String = 5009,
 	Prop_DisplayHiddenArea_Binary_Start = 5100,
+	Prop_DisplayHiddenArea_Standard_Right = 5101,
+	Prop_DisplayHiddenArea_Inverse_Left = 5102,
+	Prop_DisplayHiddenArea_Inverse_Right = 5103,
+
+	Prop_DisplayHiddenArea_LineLoop_Left = 5104,
+	Prop_DisplayHiddenArea_LineLoop_Right = 5105,
+
 	Prop_DisplayHiddenArea_Binary_End = 5150,
 	Prop_ParentContainer = 5151,
 	Prop_OverrideContainer_Uint64 = 5152,

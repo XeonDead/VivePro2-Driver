@@ -99,6 +99,22 @@
 				]
 			},
 			{
+				"name": "/settings/vivepro2/smartDistortion",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Experimental HTC Smart Distortion",
+				"text": "Requires the DLL lens backend. With the built-in backend, exact distortion is used instead. Restart SteamVR after changing.",
+				"requires_restart": true
+			},
+			{
+				"name": "/settings/vivepro2/projectionNegateY",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Experimental projection Y negation",
+				"text": "Default off. Restart SteamVR after changing.",
+				"requires_restart": true
+			},
+			{
 				"name": "/settings/vivepro2/directModeBackend",
 				"type": "string",
 				"control": "select",
