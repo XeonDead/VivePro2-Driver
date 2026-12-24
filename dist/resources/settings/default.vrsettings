@@ -15,6 +15,7 @@
 		"photonsToVblank": -1.0,
 		"liquidvr009Lens": true,
 		"autoBrightness": true,
-		"liquidvr009RealVsync": true
+		"liquidvr009RealVsync": true,
+		"liquidvr009Atw": 1.0
 	}
 }

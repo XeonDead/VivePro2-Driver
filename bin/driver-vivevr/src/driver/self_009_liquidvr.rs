@@ -17,13 +17,14 @@ use vive_hid::Mode;
 
 use crate::{
 	driver_context::get_interface,
-	openvr::{IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version},
+	openvr::{IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version, TrackedDevicePose_t},
 	setting, settings::Setting,
 };
 
 const LVR009_LENS: Setting<bool> = setting!("vivepro2", "liquidvr009Lens");
 const AUTO_BRIGHTNESS: Setting<bool> = setting!("vivepro2", "autoBrightness");
 const REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
+const ATW_PARAM: Setting<f32> = setting!("vivepro2", "liquidvr009Atw");
 type VsyncCallback = extern "C" fn(f64);
 type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
 
@@ -43,6 +44,45 @@ extern "C" fn on_lvr_vsync(offset_seconds: f64) {
 		}
 	}
 }
+type PoseCallback = extern "C" fn(f32, *mut f32, *mut f32) -> i32;
+type Lvr009SetPoseCbFn = unsafe extern "C" fn(PoseCallback);
+type Lvr009SetAtwParamFn = unsafe extern "C" fn(f32);
+
+static POSE_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
+
+extern "C" fn on_lvr_pose(pred_sec: f32, out_mat: *mut f32, out_meta: *mut f32) -> i32 {
+	if out_mat.is_null() || out_meta.is_null() {
+		return 0;
+	}
+	if POSE_HOST.get().is_none() {
+		if let Ok(host) = get_interface::<IVRServerDriverHostVtable>(IVRServerDriverHost_Version) {
+			let _ = POSE_HOST.set(host);
+		}
+	}
+	if let Some(host) = POSE_HOST.get() {
+		let mut poses: [TrackedDevicePose_t; 16] = unsafe { std::mem::zeroed() };
+		host.GetRawTrackedDevicePoses(pred_sec, poses.as_mut_ptr(), 16);
+		let p = &poses[0];
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				&p.mDeviceToAbsoluteTracking as *const _ as *const f32,
+				out_mat,
+				12,
+			);
+			let m_out = std::slice::from_raw_parts_mut(out_meta, 6);
+			m_out[0] = p.vAngularVelocity.v[0];
+			m_out[1] = p.vAngularVelocity.v[1];
+			m_out[2] = p.vAngularVelocity.v[2];
+			m_out[3] = p.vVelocity.v[0];
+			m_out[4] = p.vVelocity.v[1];
+			m_out[5] = p.vVelocity.v[2];
+		}
+		if p.bPoseIsValid { 1 } else { 0 }
+	} else {
+		0
+	}
+}
+
 type LumCallback = extern "C" fn(f32, f32);
 type Lvr009SetLumCbFn = unsafe extern "C" fn(LumCallback);
 
@@ -200,6 +240,22 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			mode.height,
 			lvr009_log_cb,
 		);
+		let atw_val = ATW_PARAM.get();
+		if atw_val != 0.0 {
+			if let Ok(set_pose_cb) = lib.get::<Lvr009SetPoseCbFn>(b"lvr009_set_pose_callback") {
+				set_pose_cb(on_lvr_pose as PoseCallback);
+			} else {
+				warn!("lvr009 missing optional export lvr009_set_pose_callback; ATW disabled");
+			}
+			if let Ok(set_atw) = lib.get::<Lvr009SetAtwParamFn>(b"lvr009_set_atw_param") {
+				set_atw(atw_val);
+			} else {
+				warn!("lvr009 missing optional export lvr009_set_atw_param; ATW disabled");
+			}
+			info!("lvr009 liquidvr009Atw={atw_val}: pose callback and ATW param registered");
+		} else {
+			info!("lvr009 liquidvr009Atw=0 (off)");
+		}
 		if REAL_VSYNC.get() {
 			if let Ok(set_vsync_cb) = lib.get::<Lvr009SetVsyncCbFn>(b"lvr009_set_vsync_callback") {
 				set_vsync_cb(on_lvr_vsync as VsyncCallback);
