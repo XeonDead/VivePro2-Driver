@@ -59,11 +59,11 @@ void log_line(const wchar_t* fmt, ...) {
 	SYSTEMTIME st{};
 	GetLocalTime(&st);
 	wchar_t full[1200];
-	swprintf_s(full, _countof(full), L"%04u-%02u-%02u %02u:%02u:%02u.%03u %s\r\n",
+	swprintf_s(full, _countof(full), L"%04u-%02u-%02u %02u:%02u:%02u.%03u %ls\r\n",
 		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, body);
 
 	if (g_consoleMode) {
-		wprintf(L"%s", full);
+		wprintf(L"%ls", full);
 		fflush(stdout);
 	}
 	OutputDebugStringW(full);
@@ -121,7 +121,7 @@ void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tra
 	HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
 		FALSE, pid);
 	if (!hProc) {
-		log_line(L"OpenProcess failed for %s pid=%lu gle=%lu", name, pid, GetLastError());
+		log_line(L"OpenProcess failed for %ls pid=%lu gle=%lu", name, pid, GetLastError());
 		return;
 	}
 
@@ -155,7 +155,7 @@ void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tra
 
 	if (!ps.appliedLogged || gpuBefore != kGpuPrioRealtime || cpuBefore != kCpuPrioHigh
 		|| gpuAfter != kGpuPrioRealtime || cpuAfter != kCpuPrioHigh) {
-		log_line(L"%s pid=%lu gpuPrio before=0x%lx setNt=0x%08lx after=0x%lx (getNt=0x%08lx) cpuClass before=0x%lx after=0x%lx",
+		log_line(L"%ls pid=%lu gpuPrio before=0x%lx setNt=0x%08lx after=0x%lx (getNt=0x%08lx) cpuClass before=0x%lx after=0x%lx",
 			name, pid, static_cast<unsigned long>(gpuBefore), static_cast<unsigned long>(gpuSet),
 			static_cast<unsigned long>(gpuAfter), static_cast<unsigned long>(gpuGet1),
 			static_cast<unsigned long>(cpuBefore), static_cast<unsigned long>(cpuAfter));
@@ -167,11 +167,11 @@ void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tra
 		if (OpenProcessToken(hProc, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) {
 			DWORD perr = 0;
 			bool ok = enable_token_privilege(hTok, L"SeIncreaseBasePriorityPrivilege", &perr);
-			log_line(L"%s pid=%lu enable SeIncreaseBasePriorityPrivilege ok=%d gle=%lu",
+			log_line(L"%ls pid=%lu enable SeIncreaseBasePriorityPrivilege ok=%d gle=%lu",
 				name, pid, ok ? 1 : 0, perr);
 			CloseHandle(hTok);
 		} else {
-			log_line(L"%s pid=%lu OpenProcessToken failed gle=%lu", name, pid, GetLastError());
+			log_line(L"%ls pid=%lu OpenProcessToken failed gle=%lu", name, pid, GetLastError());
 		}
 		ps.privilegeLogged = true;
 	}
@@ -331,7 +331,7 @@ int install_service() {
 			wprintf(L"Service already running (registered auto-start).\n");
 		}
 	} else {
-		wprintf(L"Service installed and started (LocalSystem, auto-start): %s\n", kServiceName);
+		wprintf(L"Service installed and started (LocalSystem, auto-start): %ls\n", kServiceName);
 	}
 	CloseServiceHandle(svc);
 	CloseServiceHandle(scm);
@@ -368,7 +368,7 @@ int uninstall_service() {
 	DWORD err = GetLastError();
 	CloseServiceHandle(svc);
 	CloseServiceHandle(scm);
-	wprintf(L"DeleteService %s gle=%lu\n", ok ? L"ok" : L"failed", err);
+	wprintf(L"DeleteService %ls gle=%lu\n", ok ? L"ok" : L"failed", err);
 	return ok ? 0 : 1;
 }
 
