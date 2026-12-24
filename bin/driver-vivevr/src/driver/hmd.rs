@@ -29,7 +29,7 @@ use cppvtbl::{impl_vtables, HasVtable, VtableRef, WithVtables};
 use lens_distortion::{Eye, HtcLens, LeftRightTopBottom, LensClient, LensLibrary, StubClient};
 use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, ETrackedDeviceProperty, ETrackedPropertyError,
-	HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
+	HmdMatrix34_t, HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
 };
 use tracing::{error, info, instrument, warn};
 use vive_hid::{Mode, SteamDevice, ViveDevice, MAX_BRIGHTNESS, MIN_BRIGHTNESS};
@@ -54,6 +54,7 @@ const DIRECT_MODE_BACKEND: Setting<String> = setting!("vivepro2", "directModeBac
 const LIQUIDVR009_REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
 const VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
 const PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
+const IPD_OFFSET: Setting<f32> = setting!("steamvr", "ipdOffset");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
@@ -708,6 +709,91 @@ enum IpdFilterAction {
 	Suppressed,
 }
 
+fn eye_to_head_matrix(total_ipd_m: f32, head_depth_m: f32, left: bool) -> HmdMatrix34_t {
+	let sign = if left { -0.5 } else { 0.5 };
+	// C HmdMatrix34_t is row-major float[3][4]; crate field is [[f32; 3]; 4], so write flat.
+	let vals = [
+		1.0,
+		0.0,
+		0.0,
+		sign * total_ipd_m,
+		0.0,
+		1.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		1.0,
+		head_depth_m,
+	];
+	let mut mat = HmdMatrix34_t { m: [[0.0; 3]; 4] };
+	for (dst, src) in mat.m.iter_mut().flatten().zip(vals) {
+		*dst = src;
+	}
+	mat
+}
+
+fn read_head_depth_m(container: PropertyContainerHandle_t) -> f32 {
+	let mut depth = 0.015f32;
+	let mut entry = PropertyRead_t {
+		prop: ETrackedDeviceProperty::Prop_UserHeadToEyeDepthMeters_Float,
+		pvBuffer: (&mut depth as *mut f32).cast(),
+		unBufferSize: std::mem::size_of::<f32>() as u32,
+		unTag: k_unFloatPropertyTag,
+		unRequiredBufferSize: 0,
+		eError: ETrackedPropertyError::TrackedProp_Success,
+	};
+	let batch_err = PROPERTIES.ReadPropertyBatch(container, &mut entry, 1);
+	if batch_err != ETrackedPropertyError::TrackedProp_Success
+		|| entry.eError != ETrackedPropertyError::TrackedProp_Success
+		|| !depth.is_finite()
+	{
+		return 0.015;
+	}
+	depth
+}
+
+fn push_eye_to_head_transform(container: PropertyContainerHandle_t, ipd_m: f32) {
+	let total_ipd = ipd_m + IPD_OFFSET.get();
+	let depth = read_head_depth_m(container);
+	let left = eye_to_head_matrix(total_ipd, depth, true);
+	let right = eye_to_head_matrix(total_ipd, depth, false);
+	match get_interface::<IVRServerDriverHostVtable>(IVRServerDriverHost_Version) {
+		Ok(host) => {
+			host.SetDisplayEyeToHead(0, &left, &right);
+			info!(
+				"eye-to-head pushed to host: total_ipd={total_ipd:.5}m left_x={:.5} right_x={:.5} z={depth:.4}m",
+				-0.5 * total_ipd,
+				0.5 * total_ipd
+			);
+		}
+		Err(err) => {
+			warn!("failed to get IVRServerDriverHost for SetDisplayEyeToHead: {err}");
+		}
+	}
+}
+
+#[cfg(test)]
+mod eye_to_head_tests {
+	use super::eye_to_head_matrix;
+
+	#[test]
+	fn matrix_matches_c_row_major_layout_and_signs() {
+		let l = eye_to_head_matrix(0.066, 0.015, true);
+		let r = eye_to_head_matrix(0.066, 0.015, false);
+		let lf: Vec<f32> = l.m.iter().flatten().copied().collect();
+		let rf: Vec<f32> = r.m.iter().flatten().copied().collect();
+		assert_eq!(lf.len(), 12);
+		assert!((lf[3] + 0.033).abs() < 1e-6);
+		assert!((rf[3] - 0.033).abs() < 1e-6);
+		assert!((lf[11] - 0.015).abs() < 1e-6);
+		assert_eq!(lf[0], 1.0);
+		assert_eq!(lf[5], 1.0);
+		assert_eq!(lf[10], 1.0);
+		assert_eq!(lf[7], 0.0);
+	}
+}
+
 struct IpdFilter {
 	last_reported: u16,
 	last_sampled: u16,
@@ -918,6 +1004,7 @@ fn run_status_updater(
 								PropertyValue::Float(status.ipd_meters()),
 							)],
 						);
+						push_eye_to_head_transform(container, status.ipd_meters());
 					}
 					IpdFilterAction::Suppressed => {
 						info!(
