@@ -187,7 +187,7 @@ fn load_library() -> Result<LensLibraryMethods> {
 
 	for lib in ["ucrtbase.dll", "vcruntime140.dll", "msvcp140.dll"] {
 		let _span = info_span!("lib", lib = lib).entered();
-		let mut m = PeImage::open(dbg!(format!("{libs}/{lib}")))?;
+		let mut m = PeImage::open(format!("{libs}/{lib}"))?;
 		m.resolve_imports(override_import, &*PEB)?;
 		let m = m.finish()?;
 		unsafe {

@@ -31,7 +31,7 @@ use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, ETrackedDeviceProperty, ETrackedPropertyError,
 	HmdMatrix34_t, HmdVector2_t, IVRProperties, PropertyContainerHandle_t, PropertyRead_t,
 };
-use tracing::{error, info, instrument, warn};
+use tracing::{debug, error, info, warn};
 use vive_hid::{Mode, SteamDevice, ViveDevice, MAX_BRIGHTNESS, MIN_BRIGHTNESS};
 
 use crate::openvr::{
@@ -455,7 +455,6 @@ fn set_eye_output_viewport(
 }
 
 impl IVRDisplayComponent for HmdDisplay {
-	#[instrument(skip(self))]
 	fn GetWindowBounds(&self, pnX: *mut i32, pnY: *mut i32, pnWidth: *mut u32, pnHeight: *mut u32) {
 		set_window_bounds(self.mode, pnX, pnY, pnWidth, pnHeight);
 	}
@@ -472,7 +471,6 @@ impl IVRDisplayComponent for HmdDisplay {
 		set_recommended_render_target_size(self.mode, pnWidth, pnHeight);
 	}
 
-	#[instrument(skip(self))]
 	fn GetEyeOutputViewport(
 		&self,
 		eEye: EVREye,
@@ -484,7 +482,6 @@ impl IVRDisplayComponent for HmdDisplay {
 		set_eye_output_viewport(self.mode, eEye, pnX, pnY, pnWidth, pnHeight);
 	}
 
-	#[instrument(skip(self))]
 	fn GetProjectionRaw(
 		&self,
 		eEye: EVREye,
@@ -507,7 +504,6 @@ impl IVRDisplayComponent for HmdDisplay {
 		}
 	}
 
-	#[instrument(skip(self))]
 	fn ComputeDistortion(&self, eEye: EVREye, fU: f32, fV: f32) -> DistortionCoordinates_t {
 		let distort = |lens: &dyn LensClient| -> Result<DistortionCoordinates_t> {
 			let result = lens.distort(
@@ -761,7 +757,7 @@ fn push_eye_to_head_transform(container: PropertyContainerHandle_t, ipd_m: f32) 
 	match get_interface::<IVRServerDriverHostVtable>(IVRServerDriverHost_Version) {
 		Ok(host) => {
 			host.SetDisplayEyeToHead(0, &left, &right);
-			info!(
+			debug!(
 				"eye-to-head pushed to host: total_ipd={total_ipd:.5}m left_x={:.5} right_x={:.5} z={depth:.4}m",
 				-0.5 * total_ipd,
 				0.5 * total_ipd
@@ -1007,7 +1003,7 @@ fn run_status_updater(
 						push_eye_to_head_transform(container, status.ipd_meters());
 					}
 					IpdFilterAction::Suppressed => {
-						info!(
+						debug!(
 							"ipd suppressed by hysteresis: raw {} ({:.2} mm), prev_reported {} ({:.2} mm), delta={:+} LSB, ipd_adc={}, report_size=0x{:02x}",
 							status.ipd,
 							status.ipd as f32 * 0.01,

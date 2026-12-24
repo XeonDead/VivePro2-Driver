@@ -29,6 +29,7 @@ const LVR009_LENS: Setting<bool> = setting!("vivepro2", "liquidvr009Lens");
 const AUTO_BRIGHTNESS: Setting<bool> = setting!("vivepro2", "autoBrightness");
 const REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
 const ATW_PARAM: Setting<f32> = setting!("vivepro2", "liquidvr009Atw");
+const HP_DEVICE: Setting<bool> = setting!("vivepro2", "liquidvr009HpDevice");
 type VsyncCallback = extern "C" fn(f64);
 type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
 
@@ -51,6 +52,7 @@ extern "C" fn on_lvr_vsync(offset_seconds: f64) {
 type PoseCallback = extern "C" fn(f32, *mut f32, *mut f32) -> i32;
 type Lvr009SetPoseCbFn = unsafe extern "C" fn(PoseCallback);
 type Lvr009SetAtwParamFn = unsafe extern "C" fn(f32);
+type Lvr009SetHpDeviceFn = unsafe extern "C" fn(i32);
 
 static POSE_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
 
@@ -241,6 +243,13 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 				return null_mut();
 			}
 		};
+		let hp_device = HP_DEVICE.get();
+		if let Ok(set_hp) = lib.get::<Lvr009SetHpDeviceFn>(b"lvr009_set_hp_device") {
+			set_hp(hp_device as i32);
+			info!("lvr009 liquidvr009HpDevice={hp_device} passed to lvr009 before create");
+		} else if hp_device {
+			warn!("lvr009 missing optional export lvr009_set_hp_device; HP3D toggle ignored");
+		}
 		if AUTO_BRIGHTNESS.get() {
 			if let Ok(set_lum_cb) = lib.get::<Lvr009SetLumCbFn>(b"lvr009_set_luminance_callback") {
 				set_lum_cb(on_luminance as LumCallback);

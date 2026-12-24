@@ -9,7 +9,7 @@ use openvr::{
 	IVRDriverInput_Version, IVRProperties, IVRPropertiesVtable, IVRProperties_Version,
 	PropertyWrite_t,
 };
-use tracing::{error, instrument, warn};
+use tracing::{error, warn};
 
 use crate::driver_context::get_interface;
 use crate::openvr::{EVRSettingsError, IVRSettings, IVRSettingsVtable, IVRSettings_Version};
@@ -26,7 +26,6 @@ macro_rules! impl_setting {
 	($ty:ty, $get_meth:ident, $set_meth:ident, $default:expr) => {
 		#[allow(dead_code)]
 		impl Setting<$ty> {
-			#[instrument]
 			pub fn get(&self) -> $ty {
 				let mut err = EVRSettingsError::VRSettingsError_None;
 				let v = SETTINGS.$get_meth(self.0, self.1, &mut err);
@@ -36,7 +35,6 @@ macro_rules! impl_setting {
 				}
 				v
 			}
-			#[instrument]
 			pub fn set(&self, value: $ty) {
 				let mut err = EVRSettingsError::VRSettingsError_None;
 				SETTINGS.$set_meth(self.0, self.1, value, &mut err);
@@ -53,7 +51,6 @@ impl_setting!(f32, GetFloat, SetFloat, 0.0);
 
 const STRING_SIZE: usize = 65535;
 impl Setting<String> {
-	#[instrument]
 	pub fn get(&self) -> String {
 		let err = || -> Result<String> {
 			let mut err = EVRSettingsError::VRSettingsError_None;

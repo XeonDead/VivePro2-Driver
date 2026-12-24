@@ -5,6 +5,7 @@
 // amdlvr64.dll (same sequence as native/diagnostics/amdlvr-panel-probe/probe.cpp).
 
 #include <windows.h>
+#include <timeapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
@@ -48,6 +49,7 @@ VsyncFn g_vsyncFn = nullptr;
 using PoseFn = int(__cdecl*)(float predSeconds, float* outMat12, float* outMeta6);
 PoseFn g_poseFn = nullptr;
 float g_atwParam = 0.0f;
+std::atomic<int> g_hpDeviceEnabled{1};
 std::atomic<double> g_lastVsFenceQpc{0.0};
 
 void log_msg(int level, const char* fmt, ...) {
@@ -828,10 +830,48 @@ bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const floa
 	{
 		std::lock_guard<std::mutex> lk(st.mutex);
 		if (st.d3d_ready.load()) return true;
+		MMRESULT tbr = timeBeginPeriod(1);
+		log_msg(1, "lvr009c timeBeginPeriod(1) ret=%u", (unsigned)tbr);
+
+		bool hpCreated = false;
+		if (g_hpDeviceEnabled.load()) {
+			HMODULE hAlvr = LoadLibraryA("amdlvr64.dll");
+			auto fnInit = hAlvr ? reinterpret_cast<ALVRInit_Fn>(GetProcAddress(hAlvr, "ALVRInit")) : nullptr;
+			void* hpFactory = nullptr;
+			if (fnInit && fnInit(kAlvrVersion11, &hpFactory) == ALVR_OK && hpFactory) {
+				using HP3DFn = ALVR_RESULT(__fastcall*)(void*, void*, uint32_t, uint32_t, uint32_t,
+					D3D_FEATURE_LEVEL*, uint32_t, uint32_t, void**, void*, void**);
+				void** vt = *reinterpret_cast<void***>(hpFactory);
+				auto hpFn = reinterpret_cast<HP3DFn>(vt[5]);
+				D3D_FEATURE_LEVEL hpLevels[1] = { D3D_FEATURE_LEVEL_11_1 };
+				void* hpDev = nullptr;
+				void* hpCtx = nullptr;
+				ALVR_RESULT hpRet = hpFn(hpFactory, nullptr, D3D_DRIVER_TYPE_HARDWARE, 0u, 0x20u,
+					hpLevels, 1, D3D11_SDK_VERSION, &hpDev, nullptr, &hpCtx);
+				if (hpRet == ALVR_OK && hpDev && hpCtx) {
+					st.device.Attach(static_cast<ID3D11Device*>(hpDev));
+					st.ctx.Attach(static_cast<ID3D11DeviceContext*>(hpCtx));
+					hpCreated = true;
+				} else {
+					if (hpCtx) static_cast<ID3D11DeviceContext*>(hpCtx)->Release();
+					if (hpDev) static_cast<ID3D11Device*>(hpDev)->Release();
+					log_msg(2, "lvr009c HP3D create failed ret=%d hpDev=%p hpCtx=%p; falling back to D3D11CreateDevice",
+						(int)hpRet, hpDev, hpCtx);
+				}
+			} else {
+				log_msg(2, "lvr009c ALVRInit for HP3D unavailable hAlvr=%p fac=%p; falling back to D3D11CreateDevice",
+					(void*)hAlvr, hpFactory);
+			}
+		}
+		log_msg(1, "lvr009c D3D11 device source=%s", hpCreated ? "ALVR_HP3D_slot5" : "D3D11CreateDevice_fallback");
+
 		D3D_FEATURE_LEVEL levels[1] = { D3D_FEATURE_LEVEL_11_0 };
-		HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-			D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
-			st.device.GetAddressOf(), nullptr, st.ctx.GetAddressOf());
+		HRESULT hr = S_OK;
+		if (!hpCreated) {
+			hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+				D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
+				st.device.GetAddressOf(), nullptr, st.ctx.GetAddressOf());
+		}
 		if (FAILED(hr) || !st.device || !st.ctx) {
 			log_msg(2, "lvr009c D3D11CreateDevice failed hr=0x%08x", (unsigned)hr);
 			return false;
@@ -1804,6 +1844,10 @@ __declspec(dllexport) void __cdecl lvr009_set_atw_param(float p) {
 	if (g_logFn) log_msg(1, "lvr009c liquidvr009Atw param set to %.4f", p);
 }
 
+__declspec(dllexport) void __cdecl lvr009_set_hp_device(int enabled) {
+	g_hpDeviceEnabled.store(enabled);
+}
+
 __declspec(dllexport) void __cdecl lvr009_set_luminance_callback(LumFn cb) {
 	g_lumFn = cb;
 	if (g_logFn) log_msg(1, "lvr009c luminance callback registered");
@@ -1825,7 +1869,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag atw-dyn-1");
+	log_msg(1, "lvr009c build-tag hp3d-1");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 

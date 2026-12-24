@@ -21,6 +21,10 @@ try {
 	if ($LASTEXITCODE -ne 0) {
 		throw "lvr009 native build failed with exit code $LASTEXITCODE"
 	}
+	& (Join-Path $Workspace "native\prio-helper\build.ps1") -DistBinDir $BinDir
+	if ($LASTEXITCODE -ne 0) {
+		throw "prio-helper native build failed with exit code $LASTEXITCODE"
+	}
 	Copy-Item -LiteralPath (Join-Path $Workspace "target\release\driver_vivevr.dll") -Destination (Join-Path $BinDir "driver_viveVR.dll") -Force
 	Copy-Item -LiteralPath (Join-Path $Source "bin\linux64\lens-distort") -Destination $BinDir -Recurse -Force
 	Write-Host "Windows driver packaged at $BinDir"

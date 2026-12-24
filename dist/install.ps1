@@ -58,6 +58,10 @@ if ($Restore) {
 			throw "Failed to restore $OriginalDriver"
 		}
 	}
+	$InstalledHelper = Join-Path $Target "bin\win64\vp2-prio-helper.exe"
+	if (Test-Path -LiteralPath $InstalledHelper) {
+		& $InstalledHelper --uninstall
+	}
 	Write-Host "HTC viveVR driver restored. If disabled, run vive-runtime.ps1 -Enable before starting VIVE Console."
 	return
 }
@@ -70,6 +74,11 @@ if (-not (Test-Path -LiteralPath $DriverDll)) {
 # Stop SteamVR so the driver DLL is not locked while it is being replaced.
 Get-Process -Name 'vrserver', 'vrcompositor', 'vrstartup' -ErrorAction SilentlyContinue |
 	ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { } }
+
+$ExistingHelper = Join-Path $Target "bin\win64\vp2-prio-helper.exe"
+if (Test-Path -LiteralPath $ExistingHelper) {
+	& $ExistingHelper --uninstall
+}
 
 New-Item -ItemType Directory -Path (Join-Path $Target "bin") -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $Source "driver.vrdrivermanifest") -Destination $Target -Force
@@ -91,6 +100,13 @@ foreach ($Driver in @(Get-ViveDrivers)) {
 & $VrPathReg adddriver $Target
 if ($LASTEXITCODE -ne 0) {
 	throw "Failed to register $Target"
+}
+$NewHelper = Join-Path $Target "bin\win64\vp2-prio-helper.exe"
+if (Test-Path -LiteralPath $NewHelper) {
+	& $NewHelper --install
+	if ($LASTEXITCODE -ne 0) {
+		Write-Warning "vp2-prio-helper service install failed (exit $LASTEXITCODE); driver is installed and works without it."
+	}
 }
 Write-Host "Vive Pro 2 driver installed at $Target. Start SteamVR with VIVE Console closed."
 Write-Host "Use the 'Vive Pro 2 Driver Switcher' Start Menu entry (or $Target\switch-gui.exe) to swap between this driver and HTC later."

@@ -31,7 +31,7 @@ Push-Location $BuildDir
 try {
 	& cl.exe /nologo /std:c++17 /EHsc /O2 /MT /W4 /permissive- /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
 		/I"$LiquidVRInclude" /I"$OpenVRInclude" `
-		"$SourceFile" /LD /link "/OUT:$OutputDll" d3d11.lib dxgi.lib d3dcompiler.lib
+		"$SourceFile" /LD /link "/OUT:$OutputDll" d3d11.lib dxgi.lib d3dcompiler.lib winmm.lib
 	if ($LASTEXITCODE -ne 0) {
 		throw "MSVC lvr009 build failed with exit code $LASTEXITCODE"
 	}
