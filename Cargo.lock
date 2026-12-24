@@ -708,13 +708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "directmode-util"
-version = "0.1.0"
-dependencies = [
- "windows",
-]
-
-[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -742,7 +735,6 @@ name = "driver-vivevr"
 version = "0.1.0"
 dependencies = [
  "cppvtbl",
- "directmode-util",
  "lens-distortion",
  "libc",
  "libloading",

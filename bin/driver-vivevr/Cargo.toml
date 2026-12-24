@@ -17,7 +17,6 @@ real_c_string = "1.0.1"
 valve-pm = { path = "../../crates/valve-pm" }
 vive-hid = { path = "../../crates/vive-hid" }
 lens-distortion = { path = "../../crates/lens-distortion" }
-directmode-util = { path = "../../crates/directmode-util" }
 openvr = { path = "../../crates/openvr" }
 tokio = { version = "1.34.0", features = ["rt", "rt-multi-thread"] }
 

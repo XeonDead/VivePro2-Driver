@@ -1,6 +1,3 @@
-pub mod direct_mode;
-#[cfg(windows)]
-pub mod direct_mode_009;
 mod hidden_mesh;
 pub mod hmd;
 pub mod hmd_audio;

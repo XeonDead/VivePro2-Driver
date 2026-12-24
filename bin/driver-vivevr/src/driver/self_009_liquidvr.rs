@@ -17,8 +17,12 @@ use vive_hid::Mode;
 
 use crate::{
 	driver_context::get_interface,
-	openvr::{IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version, TrackedDevicePose_t},
-	setting, settings::Setting,
+	openvr::{
+		IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version,
+		TrackedDevicePose_t,
+	},
+	setting,
+	settings::Setting,
 };
 
 const LVR009_LENS: Setting<bool> = setting!("vivepro2", "liquidvr009Lens");
@@ -77,7 +81,11 @@ extern "C" fn on_lvr_pose(pred_sec: f32, out_mat: *mut f32, out_meta: *mut f32) 
 			m_out[4] = p.vVelocity.v[1];
 			m_out[5] = p.vVelocity.v[2];
 		}
-		if p.bPoseIsValid { 1 } else { 0 }
+		if p.bPoseIsValid {
+			1
+		} else {
+			0
+		}
 	} else {
 		0
 	}
@@ -196,6 +204,17 @@ fn build_lut(lens: Option<&HtcLens>, eye: Eye, inverse: bool) -> Vec<f32> {
 }
 
 pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) -> *mut c_void {
+	let amd_probe = unsafe { Library::new("amdlvr64.dll") };
+	match amd_probe {
+		Ok(lib) => {
+			// Keep the AMD runtime loaded for the session, matching lvr009's own LoadLibraryA lifetime.
+			std::mem::forget(lib);
+		}
+		Err(err) => {
+			error!("liquidvr009 requires AMD LiquidVR runtime amdlvr64.dll, which failed to load ({err}); falling back to native DirectMode");
+			return null_mut();
+		}
+	}
 	let dll_path = match sibling_dll_path("lvr009.dll") {
 		Ok(p) => p,
 		Err(err) => {
@@ -261,7 +280,9 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 				set_vsync_cb(on_lvr_vsync as VsyncCallback);
 				info!("lvr009 liquidvr009RealVsync=true: vsync callback registered with lvr009");
 			} else {
-				warn!("lvr009 liquidvr009RealVsync=true but lvr009_set_vsync_callback export missing");
+				warn!(
+					"lvr009 liquidvr009RealVsync=true but lvr009_set_vsync_callback export missing"
+				);
 			}
 		} else {
 			info!("lvr009 liquidvr009RealVsync=false: legacy vrserver auto vsync (2043 unset)");

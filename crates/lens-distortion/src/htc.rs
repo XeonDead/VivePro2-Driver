@@ -127,9 +127,9 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 	}
 	if minor == 8 {
 		let base = if matches!(eye, Eye::Left) {
-			14882.2529296875_f32
+			14882.253_f32
 		} else {
-			14861.041015625_f32
+			14861.041_f32
 		};
 		let t1 = ((base / (scale as f32)) as f64 / 1000.0) as f32;
 		let new_focal = (t1 as f64 * 1000.0 / 21.14999961853027_f64 / (global_res.0 * 0.5)) as f32;
@@ -191,14 +191,14 @@ fn parse_eye(root: &Value, eye: Eye, global_res: (f64, f64)) -> Result<EyeParams
 			k[i + 1] = cn[&key].as_f64().unwrap_or(0.0);
 		}
 		let mut p = [0.0f64; 6];
-		for i in 0..p_count {
+		for (i, slot) in p.iter_mut().enumerate().take(p_count) {
 			let key = format!("p{}", i + 1);
-			p[i] = cn[&key].as_f64().unwrap_or(0.0);
+			*slot = cn[&key].as_f64().unwrap_or(0.0);
 		}
 		let mut s = [0.0f64; 4];
-		for i in 0..s_count {
+		for (i, slot) in s.iter_mut().enumerate().take(s_count) {
 			let key = format!("s{}", i + 1);
-			s[i] = cn[&key].as_f64().unwrap_or(0.0);
+			*slot = cn[&key].as_f64().unwrap_or(0.0);
 		}
 		coeffs.push(ChannelCoeffs { k, p, s });
 	}
@@ -268,8 +268,8 @@ impl EyeParams {
 				let r6 = r4 * r2;
 				let mut radial_series = 0.0;
 				let mut rp = 1.0;
-				for j in 0..=12 {
-					radial_series += rp * c.k[j];
+				for &kj in &c.k {
+					radial_series += rp * kj;
 					rp *= r;
 				}
 				let p = &c.p;

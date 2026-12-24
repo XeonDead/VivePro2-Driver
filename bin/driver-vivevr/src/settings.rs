@@ -5,9 +5,9 @@ use cppvtbl::VtableRef;
 use once_cell::sync::Lazy;
 use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, k_unInt32PropertyTag,
-	EPropertyWriteType,
-	ETrackedDeviceProperty, ETrackedPropertyError, IVRDriverInputVtable, IVRDriverInput_Version,
-	IVRProperties, IVRPropertiesVtable, IVRProperties_Version, PropertyWrite_t,
+	EPropertyWriteType, ETrackedDeviceProperty, ETrackedPropertyError, IVRDriverInputVtable,
+	IVRDriverInput_Version, IVRProperties, IVRPropertiesVtable, IVRProperties_Version,
+	PropertyWrite_t,
 };
 use tracing::{error, instrument, warn};
 

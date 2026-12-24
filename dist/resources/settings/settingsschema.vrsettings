@@ -111,12 +111,11 @@
 				"type": "string",
 				"control": "select",
 				"label": "DirectMode 009 backend",
-				"text": "A/B for DirectMode 009 presentation hook. steamvr = current pass-through adapter. prototype = instrumented Rust 009 component wrapping the underlying 009 presenter (logs dm009 timing/pose/mutex stats; does not change rendering). Restart SteamVR after changing.",
+				"text": "steamvr passes SteamVR's native DirectMode 009 component straight through. liquidvr009 uses the self-owned D3D11 + AMD LiquidVR presenter (lvr009.dll, AMD GPU only) with lens pass, 6DOF ATW and auto-brightness, and falls back to native DirectMode if AMD LiquidVR is unavailable. Restart SteamVR after changing.",
 				"requires_restart": true,
 				"options": [
-					{ "value": "steamvr", "label": "Default pass-through (steamvr)" },
-					{ "value": "prototype", "label": "Rust 009 prototype (dm009 telemetry)" },
-					{ "value": "liquidvr009", "label": "Self-owned 009 + LiquidVR (lvr009, prototype)" }
+					{ "value": "steamvr", "label": "Native pass-through (steamvr)" },
+					{ "value": "liquidvr009", "label": "Self-owned 009 + LiquidVR (AMD GPU)" }
 				]
 			},
 			{

@@ -240,7 +240,9 @@ mod tests {
 
 	fn mesh_area(vertices: &[[f32; 2]]) -> f64 {
 		vertices
-			.chunks_exact(3)
+			.as_chunks::<3>()
+			.0
+			.iter()
 			.map(|t| {
 				let a = [t[0][0] as f64, t[0][1] as f64];
 				let b = [t[1][0] as f64, t[1][1] as f64];

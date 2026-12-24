@@ -12,7 +12,6 @@ use std::{
 
 use crate::{
 	driver::{
-		direct_mode::DirectModeAdapter,
 		hidden_mesh::{triangulate_visibility, visibility_boundary},
 		hmd_audio::{HmdAudioKeys, HmdAudioSettings},
 		hmd_input::HmdInput,
@@ -80,11 +79,11 @@ fn auto_brightness_demand(mean_lum: f32, bright_frac: f32) -> f32 {
 	if !mean_lum.is_finite() || !bright_frac.is_finite() {
 		return 0.0;
 	}
-	let f_mean =
-		((mean_lum - AUTO_MEAN_LUM_START) / (AUTO_MEAN_LUM_FULL - AUTO_MEAN_LUM_START)).clamp(0.0, 1.0);
+	let f_mean = ((mean_lum - AUTO_MEAN_LUM_START) / (AUTO_MEAN_LUM_FULL - AUTO_MEAN_LUM_START))
+		.clamp(0.0, 1.0);
 	let f_bright = ((bright_frac - AUTO_BRIGHT_FRAC_START)
 		/ (AUTO_BRIGHT_FRAC_FULL - AUTO_BRIGHT_FRAC_START))
-	.clamp(0.0, 1.0);
+		.clamp(0.0, 1.0);
 	f_mean.max(f_bright)
 }
 
@@ -588,7 +587,10 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 		];
 		for (property, vertices) in entries {
 			if !vertices.is_empty() {
-				props.push(Property::new(property, PropertyValue::HiddenAreaMesh(vertices)));
+				props.push(Property::new(
+					property,
+					PropertyValue::HiddenAreaMesh(vertices),
+				));
 			}
 		}
 	}
@@ -598,7 +600,9 @@ fn build_visibility_properties(lens: &dyn LensClient) -> Vec<Property> {
 
 #[cfg(test)]
 mod ipd_filter_tests {
-	use super::{ipd_hysteresis_lsbs, IpdFilter, IpdFilterAction, IPD_HYSTERESIS_MM, IPD_SETTLE_POLLS};
+	use super::{
+		ipd_hysteresis_lsbs, IpdFilter, IpdFilterAction, IPD_HYSTERESIS_MM, IPD_SETTLE_POLLS,
+	};
 
 	#[test]
 	fn initial_and_zero_handling() {
@@ -678,9 +682,6 @@ mod ipd_filter_tests {
 pub struct HmdDriver {
 	real: &'static VtableRef<ITrackedDeviceServerDriverVtable>,
 	display: *mut c_void,
-	direct_mode: OnceLock<usize>,
-	#[cfg(windows)]
-	direct_mode_009: OnceLock<usize>,
 	#[cfg(windows)]
 	liquidvr_009: OnceLock<usize>,
 	lens_model: Option<Arc<HtcLens>>,
@@ -793,9 +794,7 @@ fn run_status_updater(
 	let mut ipd_filter = IpdFilter::new(ipd_hysteresis_lsbs(IPD_HYSTERESIS_MM));
 	info!(
 		"IPD hysteresis: {:.2} mm ({} raw LSBs, settle after {} unchanged polls)",
-		IPD_HYSTERESIS_MM,
-		ipd_filter.threshold_lsbs,
-		IPD_SETTLE_POLLS
+		IPD_HYSTERESIS_MM, ipd_filter.threshold_lsbs, IPD_SETTLE_POLLS
 	);
 	let mut last_status = Instant::now();
 	// Real-time brightness: follow SteamVR's analog-gain slider (analogGain),
@@ -808,7 +807,10 @@ fn run_status_updater(
 	let mut last_sound_boost = SOUND_BOOST.get();
 	while !stop.load(Ordering::Relaxed) {
 		let manual_brightness = brightness_from_gain(ANALOG_GAIN.get());
-		let dt_s = last_brightness_tick.elapsed().as_secs_f32().clamp(0.001, 0.5);
+		let dt_s = last_brightness_tick
+			.elapsed()
+			.as_secs_f32()
+			.clamp(0.001, 0.5);
 		last_brightness_tick = Instant::now();
 		let mut auto_active = false;
 		let mut demand_target = 0.0f32;
@@ -848,7 +850,8 @@ fn run_status_updater(
 			brightness_demand_val = demand_target;
 		}
 		let dim_range = manual_brightness.saturating_sub(MIN_BRIGHTNESS) as f32;
-		let brightness = (manual_brightness as f32 - brightness_demand_val * dim_range).round() as u8;
+		let brightness =
+			(manual_brightness as f32 - brightness_demand_val * dim_range).round() as u8;
 		if brightness != last_brightness {
 			last_brightness = brightness;
 			if let Err(e) = vive.set_brightness(brightness) {
@@ -1155,26 +1158,19 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 			);
 			#[cfg(windows)]
 			if backend.eq_ignore_ascii_case("liquidvr009") {
-				return *self.liquidvr_009.get_or_init(|| {
+				let ours = *self.liquidvr_009.get_or_init(|| {
 					crate::driver::self_009_liquidvr::create_ptr(
 						self.lens_model.clone(),
 						self.lens_inverse,
 						self.mode,
 					) as usize
 				}) as *mut c_void;
+				if !ours.is_null() {
+					return ours;
+				}
+				warn!("liquidvr009 unavailable; falling back to native DirectMode component");
 			}
-			if real.is_null() {
-				return real;
-			}
-			#[cfg(windows)]
-			if backend.eq_ignore_ascii_case("prototype") {
-				return *self.direct_mode_009.get_or_init(|| {
-					crate::driver::direct_mode_009::DirectMode009Prototype::wrap(real) as usize
-				}) as *mut c_void;
-			}
-			*self
-				.direct_mode
-				.get_or_init(|| DirectModeAdapter::wrap(real) as usize) as *mut c_void
+			real
 		} else {
 			real
 		}
@@ -1220,9 +1216,6 @@ fn wrap_hmd(
 	let hmd = Box::leak(Box::new(WithVtables::new(HmdDriver {
 		real: unsafe { VtableRef::from_raw(real) },
 		display: prepared.display,
-		direct_mode: OnceLock::new(),
-		#[cfg(windows)]
-		direct_mode_009: OnceLock::new(),
 		#[cfg(windows)]
 		liquidvr_009: OnceLock::new(),
 		lens_model: prepared.lens_model.clone(),
