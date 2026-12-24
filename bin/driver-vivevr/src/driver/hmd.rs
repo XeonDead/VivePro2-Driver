@@ -52,17 +52,64 @@ const VOLUME_LIMIT_PERCENT: Setting<i32> = setting!("vivepro2", "volumeLimitPerc
 const SOUND_BOOST: Setting<bool> = setting!("vivepro2", "soundBoost");
 const LENS_BACKEND: Setting<String> = setting!("vivepro2", "lensBackend");
 const DIRECT_MODE_BACKEND: Setting<String> = setting!("vivepro2", "directModeBackend");
+const LIQUIDVR009_REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
 const VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
 const PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 // SteamVR's built-in HMD brightness slider writes this global setting; the
 // driver mirrors it onto the panel's setbrightness command in real time.
 const ANALOG_GAIN: Setting<f32> = setting!("steamvr", "analogGain");
+const AUTO_BRIGHTNESS: Setting<bool> = setting!("vivepro2", "autoBrightness");
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const IPD_HYSTERESIS_MM: f32 = 0.5;
 const IPD_RAW_PER_MM: f32 = 100.0;
 // Status reports arrive at ~19 Hz (~53 ms median spacing); 20 unchanged polls settle a turn after ~1 s.
 const IPD_SETTLE_POLLS: u8 = 20;
+
+// Scene-luminance auto-brightness (dim-only above user's manual slider baseline, linear 0..1 luminance).
+// Calibrated above measured SteamVR Home baseline (mean linear lum ~0.07, range 0.017-0.143 on 2026-12-24).
+const AUTO_MEAN_LUM_START: f32 = 0.15;
+const AUTO_MEAN_LUM_FULL: f32 = 0.40;
+const AUTO_BRIGHT_FRAC_START: f32 = 0.08;
+const AUTO_BRIGHT_FRAC_FULL: f32 = 0.35;
+const AUTO_DIM_DEMAND_RATE: f32 = 0.8;
+const AUTO_RESTORE_DEMAND_RATE: f32 = 0.5;
+const AUTO_LUM_FRESH: Duration = Duration::from_millis(500);
+
+fn auto_brightness_demand(mean_lum: f32, bright_frac: f32) -> f32 {
+	if !mean_lum.is_finite() || !bright_frac.is_finite() {
+		return 0.0;
+	}
+	let f_mean =
+		((mean_lum - AUTO_MEAN_LUM_START) / (AUTO_MEAN_LUM_FULL - AUTO_MEAN_LUM_START)).clamp(0.0, 1.0);
+	let f_bright = ((bright_frac - AUTO_BRIGHT_FRAC_START)
+		/ (AUTO_BRIGHT_FRAC_FULL - AUTO_BRIGHT_FRAC_START))
+	.clamp(0.0, 1.0);
+	f_mean.max(f_bright)
+}
+
+#[cfg(test)]
+mod auto_brightness_tests {
+	use super::auto_brightness_demand;
+
+	#[test]
+	fn below_thresholds_zero_and_above_full_one() {
+		assert_eq!(auto_brightness_demand(0.14, 0.07), 0.0);
+		assert_eq!(auto_brightness_demand(0.0, 0.0), 0.0);
+		assert_eq!(auto_brightness_demand(0.40, 0.35), 1.0);
+		assert_eq!(auto_brightness_demand(0.50, 0.60), 1.0);
+		assert_eq!(auto_brightness_demand(f32::NAN, 0.5), 0.0);
+	}
+
+	#[test]
+	fn monotonic_and_bright_fraction_path_triggers() {
+		let half_mean = auto_brightness_demand(0.275, 0.0);
+		assert!((half_mean - 0.5).abs() < 1e-5);
+		let half_bright = auto_brightness_demand(0.0, 0.215);
+		assert!((half_bright - 0.5).abs() < 1e-5);
+		assert!(auto_brightness_demand(0.25, 0.10) > auto_brightness_demand(0.20, 0.10));
+	}
+}
 
 fn map_eye(eye: EVREye) -> Eye {
 	match eye {
@@ -277,6 +324,12 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 			ETrackedDeviceProperty::Prop_HasDriverDirectModeComponent_Bool,
 			PropertyValue::Bool(true),
 		));
+		if LIQUIDVR009_REAL_VSYNC.get() {
+			props.push(Property::new(
+				ETrackedDeviceProperty::Prop_DriverDirectModeSendsVsyncEvents_Bool,
+				PropertyValue::Bool(true),
+			));
+		}
 	}
 	set_properties(container, props);
 }
@@ -748,15 +801,63 @@ fn run_status_updater(
 	// Real-time brightness: follow SteamVR's analog-gain slider (analogGain),
 	// which the Video-settings brightness slider writes.
 	let mut last_brightness = brightness_from_gain(ANALOG_GAIN.get());
+	let mut brightness_demand_val = 0.0f32;
+	let mut last_brightness_tick = Instant::now();
+	let mut last_auto_log = Instant::now();
 	let mut last_nc = NOISE_CANCEL.get();
 	let mut last_sound_boost = SOUND_BOOST.get();
 	while !stop.load(Ordering::Relaxed) {
-		let brightness = brightness_from_gain(ANALOG_GAIN.get());
+		let manual_brightness = brightness_from_gain(ANALOG_GAIN.get());
+		let dt_s = last_brightness_tick.elapsed().as_secs_f32().clamp(0.001, 0.5);
+		last_brightness_tick = Instant::now();
+		let mut auto_active = false;
+		let mut demand_target = 0.0f32;
+		let mut mean_lum = 0.0f32;
+		let mut bright_frac = 0.0f32;
+		if AUTO_BRIGHTNESS.get() {
+			let lum_sample = {
+				#[cfg(windows)]
+				{
+					crate::driver::self_009_liquidvr::latest_luminance()
+				}
+				#[cfg(not(windows))]
+				{
+					None
+				}
+			};
+			if let Some((sampled_at, ml, bf)) = lum_sample {
+				if sampled_at.elapsed() < AUTO_LUM_FRESH {
+					auto_active = true;
+					mean_lum = ml;
+					bright_frac = bf;
+					demand_target = auto_brightness_demand(ml, bf);
+				}
+			}
+		}
+		let demand_rate = if demand_target > brightness_demand_val {
+			AUTO_DIM_DEMAND_RATE
+		} else {
+			AUTO_RESTORE_DEMAND_RATE
+		};
+		let demand_step = demand_rate * dt_s;
+		if demand_target > brightness_demand_val + demand_step {
+			brightness_demand_val += demand_step;
+		} else if demand_target < brightness_demand_val - demand_step {
+			brightness_demand_val -= demand_step;
+		} else {
+			brightness_demand_val = demand_target;
+		}
+		let dim_range = manual_brightness.saturating_sub(MIN_BRIGHTNESS) as f32;
+		let brightness = (manual_brightness as f32 - brightness_demand_val * dim_range).round() as u8;
 		if brightness != last_brightness {
 			last_brightness = brightness;
 			if let Err(e) = vive.set_brightness(brightness) {
 				warn!("brightness update failed: {e}");
 			}
+		}
+		if AUTO_BRIGHTNESS.get() && last_auto_log.elapsed() >= Duration::from_secs(1) {
+			last_auto_log = Instant::now();
+			info!("auto brightness: meanLum={mean_lum:.3} brightFrac={bright_frac:.3} demandTarget={demand_target:.3} demandVal={brightness_demand_val:.3} manual={manual_brightness} panel={brightness} active={auto_active}");
 		}
 		// Real-time microphone noise cancellation: follow the vivepro2.noiseCancel
 		// toggle in the Vive Pro 2 settings section; applies without a restart.

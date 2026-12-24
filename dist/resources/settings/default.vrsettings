@@ -13,6 +13,8 @@
 		"directModeBackend": "steamvr",
 		"vsyncToPhotons": 0.0004,
 		"photonsToVblank": -1.0,
-		"liquidvr009Lens": true
+		"liquidvr009Lens": true,
+		"autoBrightness": true,
+		"liquidvr009RealVsync": true
 	}
 }

@@ -126,6 +126,24 @@
 				"text": "Apply HTC lens UV lookup pass in self-owned 009 + LiquidVR presentation. Disable if vrcompositor already pre-warps layers.",
 				"requires_restart": false,
 				"default": true
+			},
+			{
+				"name": "/settings/vivepro2/autoBrightness",
+				"type": "bool",
+				"control": "toggle",
+				"label": "Auto brightness (bright scenes)",
+				"text": "Automatically dim the OLED panel when the liquidvr009 scene is too bright and restore smoothly. Uses scene luminance from lvr009; manual brightness slider remains active as baseline.",
+				"requires_restart": false,
+				"default": true
+			},
+			{
+				"name": "/settings/vivepro2/liquidvr009RealVsync",
+				"type": "bool",
+				"control": "toggle",
+				"label": "lvr009 real LiquidVR vsync events",
+				"text": "Report real panel vsync from lvr009 present worker to SteamVR (sets Prop 2043 and VsyncEvent) instead of legacy vrserver auto vsync. Experimental A/B setting.",
+				"requires_restart": true,
+				"default": true
 			}
 		]
 	}

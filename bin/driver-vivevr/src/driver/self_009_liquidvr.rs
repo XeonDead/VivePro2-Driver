@@ -2,17 +2,62 @@ use std::{
 	ffi::{c_char, c_void, CStr},
 	path::PathBuf,
 	ptr::null_mut,
-	sync::Arc,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, LazyLock, Mutex, OnceLock,
+	},
+	time::Instant,
 };
 
+use cppvtbl::VtableRef;
 use lens_distortion::{Eye, HtcLens, LensClient};
 use libloading::Library;
 use tracing::{error, info, warn};
 use vive_hid::Mode;
 
-use crate::{setting, settings::Setting};
+use crate::{
+	driver_context::get_interface,
+	openvr::{IVRServerDriverHost, IVRServerDriverHostVtable, IVRServerDriverHost_Version},
+	setting, settings::Setting,
+};
 
 const LVR009_LENS: Setting<bool> = setting!("vivepro2", "liquidvr009Lens");
+const AUTO_BRIGHTNESS: Setting<bool> = setting!("vivepro2", "autoBrightness");
+const REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
+type VsyncCallback = extern "C" fn(f64);
+type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
+
+static VSYNC_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
+static VSYNC_LOGGED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_lvr_vsync(offset_seconds: f64) {
+	if VSYNC_HOST.get().is_none() {
+		if let Ok(host) = get_interface::<IVRServerDriverHostVtable>(IVRServerDriverHost_Version) {
+			let _ = VSYNC_HOST.set(host);
+		}
+	}
+	if let Some(host) = VSYNC_HOST.get() {
+		host.VsyncEvent(offset_seconds);
+		if !VSYNC_LOGGED.swap(true, Ordering::Relaxed) {
+			info!("lvr009 real VsyncEvent callback active (IVRServerDriverHost::VsyncEvent)");
+		}
+	}
+}
+type LumCallback = extern "C" fn(f32, f32);
+type Lvr009SetLumCbFn = unsafe extern "C" fn(LumCallback);
+
+static LATEST_LUM: LazyLock<Mutex<Option<(Instant, f32, f32)>>> =
+	LazyLock::new(|| Mutex::new(None));
+
+extern "C" fn on_luminance(mean_lum: f32, bright_frac: f32) {
+	if let Ok(mut guard) = LATEST_LUM.lock() {
+		*guard = Some((Instant::now(), mean_lum, bright_frac));
+	}
+}
+
+pub fn latest_luminance() -> Option<(Instant, f32, f32)> {
+	LATEST_LUM.lock().ok().and_then(|guard| *guard)
+}
 const LUT_SIZE: u32 = 128;
 
 type Lvr009CreateFn = unsafe extern "C" fn(
@@ -137,6 +182,15 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 				return null_mut();
 			}
 		};
+		if AUTO_BRIGHTNESS.get() {
+			if let Ok(set_lum_cb) = lib.get::<Lvr009SetLumCbFn>(b"lvr009_set_luminance_callback") {
+				set_lum_cb(on_luminance as LumCallback);
+			} else {
+				warn!("lvr009 missing optional export lvr009_set_luminance_callback; auto-brightness luminance disabled");
+			}
+		} else {
+			info!("lvr009 autoBrightness=false: luminance pass disabled for clean presentation baseline");
+		}
 		let comp = create(
 			lut_l.as_ptr(),
 			lut_r.as_ptr(),
@@ -146,6 +200,16 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			mode.height,
 			lvr009_log_cb,
 		);
+		if REAL_VSYNC.get() {
+			if let Ok(set_vsync_cb) = lib.get::<Lvr009SetVsyncCbFn>(b"lvr009_set_vsync_callback") {
+				set_vsync_cb(on_lvr_vsync as VsyncCallback);
+				info!("lvr009 liquidvr009RealVsync=true: vsync callback registered with lvr009");
+			} else {
+				warn!("lvr009 liquidvr009RealVsync=true but lvr009_set_vsync_callback export missing");
+			}
+		} else {
+			info!("lvr009 liquidvr009RealVsync=false: legacy vrserver auto vsync (2043 unset)");
+		}
 		std::mem::forget(lib);
 		info!(
 			"lvr009 loaded C++ lvr009.dll from {} component={comp:p} lens_pass={lens_enabled}",
@@ -158,6 +222,15 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn luminance_callback_records_latest_sample() {
+		on_luminance(0.42, 0.15);
+		let (ts, mean_lum, bright_frac) = latest_luminance().expect("sample stored");
+		assert!(ts.elapsed().as_secs() < 5);
+		assert!((mean_lum - 0.42).abs() < 1e-6);
+		assert!((bright_frac - 0.15).abs() < 1e-6);
+	}
 
 	#[test]
 	fn identity_lut_is_unit_square_and_row_major() {

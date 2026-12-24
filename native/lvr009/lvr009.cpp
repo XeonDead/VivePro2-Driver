@@ -15,6 +15,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
@@ -39,6 +41,10 @@ namespace {
 
 using LogFn = void(__cdecl*)(int level, const char* msg);
 LogFn g_logFn = nullptr;
+using LumFn = void(__cdecl*)(float meanLum, float brightFrac);
+LumFn g_lumFn = nullptr;
+using VsyncFn = void(__cdecl*)(double offsetSeconds);
+VsyncFn g_vsyncFn = nullptr;
 
 void log_msg(int level, const char* fmt, ...) {
 	char buf[2048];
@@ -143,6 +149,27 @@ float4 PSLens(VSOut i) : SV_TARGET {
 	float b = gSrc.Sample(gSamp, rbUv.zw).b;
 	return float4(r, g, b, 1.0);
 }
+
+float3 SrgbToLinear(float3 c) {
+	float3 lo = c / 12.92;
+	float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+	return lerp(lo, hi, step(0.04045, c));
+}
+
+float4 PSLum(VSOut i) : SV_TARGET {
+	const float cell = 1.0 / 64.0;
+	const float2 offs[4] = { float2(-0.25, -0.25), float2(0.25, -0.25), float2(-0.25, 0.25), float2(0.25, 0.25) };
+	float lumSum = 0.0;
+	float brightCount = 0.0;
+	for (int k = 0; k < 4; ++k) {
+		float3 srgb = gSrc.Sample(gSamp, i.uv + offs[k] * cell).rgb;
+		float3 lin = SrgbToLinear(srgb);
+		float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+		lumSum += lum;
+		brightCount += (lum > 0.8) ? 1.0 : 0.0;
+	}
+	return float4(lumSum * 0.25, brightCount * 0.25, 0.0, 1.0);
+}
 )";
 
 ComPtr<ID3DBlob> compile_blob(const char* entry, const char* target, std::string& err) {
@@ -186,9 +213,26 @@ struct PresentWorker {
 	HANDLE doneSem = nullptr;
 	std::mutex mtx;
 	std::condition_variable cv;
-	int slotState[4] = {0, 0, 0, 0}; // 0=free, 1=queued, 2=in-flight
+	int slotState[4] = {0, 0, 0, 0}; // 0=free, 1=queued, 2=in-flight, 3=drawing, 4=held
+	uint64_t slotSeq[4] = {0, 0, 0, 0};
+	double slotTargetQpc[4] = {0.0, 0.0, 0.0, 0.0};
+	uint64_t queuedSeq = 0;
+	uint64_t doneSeq = 0;
+	uint64_t submitDoneSeq = 0;
+	bool submitRing[64] = {false};
+	uint64_t vsyncTicks = 0;
+	bool doneRing[64] = {false};
 	int rr = 0;
 	uint64_t winDone = 0;
+	uint64_t winSuperseded = 0;
+	int holdIdx = -1;
+	uint64_t winRePresents = 0;
+	double lastFtQpc = 0.0;
+	uint64_t winFtMis = 0;
+	uint64_t winFtDrop = 0;
+	uint64_t ftPendQueries = 0;
+	struct FtEntry { uint64_t seq = 0; uint32_t mis = 0; uint32_t drop = 0; bool valid = false; };
+	FtEntry ftRing[64] = {};
 	uint64_t winRenderErr = 0;
 	uint64_t winPresentErr = 0;
 	uint64_t winVsyncErr = 0;
@@ -197,6 +241,17 @@ struct PresentWorker {
 };
 
 void present_worker_main(PresentWorker* w);
+double pose_qpc_sec();
+
+struct PoseProbeShared {
+	std::atomic<double> atomicLayerQpcSec{0.0};
+	std::atomic<double> atomicLayerPredSec{0.0};
+};
+
+PoseProbeShared& pose_shared() {
+	static PoseProbeShared* s = new PoseProbeShared();
+	return *s;
+}
 
 struct LvrObjects {
 	void* display = nullptr;       // vendor D2D hidden display (IUnknown)
@@ -218,6 +273,12 @@ struct State {
 	ComPtr<ID3D11VertexShader> vs;
 	ComPtr<ID3D11PixelShader> psLayer;
 	ComPtr<ID3D11PixelShader> psLens;
+	ComPtr<ID3D11PixelShader> psLum;
+	ComPtr<ID3D11Texture2D> lumTex;
+	ComPtr<ID3D11RenderTargetView> lumRtv;
+	ComPtr<ID3D11Texture2D> lumStaging[2];
+	bool lumPending[2] = {false, false};
+	int lumWriteIdx = 0;
 	ComPtr<ID3D11RasterizerState> rs;
 	ComPtr<ID3D11SamplerState> sampler;
 	ComPtr<ID3D11BlendState> blend;
@@ -234,7 +295,7 @@ struct State {
 	ComPtr<ID3D11Texture2D> lutCaTex[2];
 	ComPtr<ID3D11ShaderResourceView> lutCaSrv[2];
 	bool lensEnabled = true;
-	int layerMode = -1;
+	int layerMode = 0;
 	uint32_t layerModeNextCheck = 0;
 	uint32_t dumpCounter = 0;
 
@@ -254,6 +315,10 @@ struct State {
 	std::unordered_map<uint64_t, ComPtr<ID3D11ShaderResourceView>> externalSrv;
 
 	uint64_t presentCalls = 0;
+	std::atomic<uint64_t> lastQueuedSeq{0};
+	uint64_t ftNextSeq = 0;
+	uint64_t lastPostVsyncTick = 0;
+	bool postTickInit = false;
 	uint64_t postCalls = 0;
 	uint64_t createCalls = 0;
 	uint64_t submitCalls = 0;
@@ -342,10 +407,13 @@ bool build_shaders(State& st) {
 	if (!psLayerBlob) { log_msg(2, "lvr009c compile PSLayer failed: %s", err.c_str()); return false; }
 	ComPtr<ID3DBlob> psLensBlob = compile_blob("PSLens", "ps_4_0", err);
 	if (!psLensBlob) { log_msg(2, "lvr009c compile PSLens failed: %s", err.c_str()); return false; }
+	ComPtr<ID3DBlob> psLumBlob = compile_blob("PSLum", "ps_4_0", err);
+	if (!psLumBlob) { log_msg(2, "lvr009c compile PSLum failed: %s", err.c_str()); return false; }
 
 	HRESULT hr = st.device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &st.vs);
 	if (SUCCEEDED(hr)) hr = st.device->CreatePixelShader(psLayerBlob->GetBufferPointer(), psLayerBlob->GetBufferSize(), nullptr, &st.psLayer);
 	if (SUCCEEDED(hr)) hr = st.device->CreatePixelShader(psLensBlob->GetBufferPointer(), psLensBlob->GetBufferSize(), nullptr, &st.psLens);
+	if (SUCCEEDED(hr)) hr = st.device->CreatePixelShader(psLumBlob->GetBufferPointer(), psLumBlob->GetBufferSize(), nullptr, &st.psLum);
 	if (FAILED(hr)) { log_msg(2, "lvr009c CreateShader failed hr=0x%08x", (unsigned)hr); return false; }
 
 	D3D11_RASTERIZER_DESC rd{};
@@ -472,7 +540,7 @@ ComPtr<ID3D11ShaderResourceView> find_layer_srv(State& st, uint64_t handle) {
 	return srv;
 }
 
-ID3D11Texture2D* find_texture_raw(State& st, uint64_t handle) {
+[[maybe_unused]] ID3D11Texture2D* find_texture_raw(State& st, uint64_t handle) {
 	for (auto& s : st.sets) {
 		for (int i = 0; i < 3; ++i) {
 			if (s.handles[i] == handle) return s.tex[i].Get();
@@ -509,26 +577,6 @@ size_t render_eye_layers_to_targets(State& st) {
 	ctx->PSSetSamplers(0, 1, samps);
 	ID3D11Buffer* cbs[1] = {st.boundsCb.Get()};
 	ctx->PSSetConstantBuffers(0, 1, cbs);
-
-	if (st.presentCalls >= st.layerModeNextCheck) {
-		st.layerModeNextCheck = (uint32_t)st.presentCalls + 10;
-		int m = st.layerMode;
-		HANDLE hf = CreateFileA("C:/Temp/vp2-captures/lvr009_mode.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-		if (hf != INVALID_HANDLE_VALUE) {
-			char buf[16] = {0};
-			DWORD rd = 0;
-			if (ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr) && rd > 0) {
-				int v = atoi(buf);
-				if (v >= 0 && v <= 3) m = v;
-			}
-			CloseHandle(hf);
-		}
-		if (m < 0 || m > 3) m = 0;
-		if (m != st.layerMode) {
-			st.layerMode = m;
-			log_msg(1, "lvr009c layerMode switched to %d at present #%llu", m, (unsigned long long)st.presentCalls);
-		}
-	}
 
 	std::vector<size_t> order;
 	for (size_t i = 0; i < layers.size(); ++i) order.push_back(i);
@@ -571,7 +619,7 @@ size_t render_eye_layers_to_targets(State& st) {
 }
 
 
-bool dump_tex_bmp(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* src, const std::string& path) {
+[[maybe_unused]] bool dump_tex_bmp(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* src, const std::string& path) {
 	if (!dev || !ctx || !src) return false;
 	D3D11_TEXTURE2D_DESC sd{};
 	src->GetDesc(&sd);
@@ -642,6 +690,37 @@ SelfDirectMode& g_component() {
 	return *c;
 }
 
+bool build_lum_targets(State& st) {
+	D3D11_TEXTURE2D_DESC td{};
+	td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+	td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	td.SampleDesc.Count = 1;
+	td.Usage = D3D11_USAGE_DEFAULT;
+	td.BindFlags = D3D11_BIND_RENDER_TARGET;
+	ComPtr<ID3D11Texture2D> tex;
+	HRESULT hr = st.device->CreateTexture2D(&td, nullptr, &tex);
+	if (SUCCEEDED(hr) && tex) hr = st.device->CreateRenderTargetView(tex.Get(), nullptr, &st.lumRtv);
+	if (FAILED(hr) || !tex || !st.lumRtv) {
+		log_msg(2, "lvr009c lumTex/RTV create failed hr=0x%08x", (unsigned)hr);
+		return false;
+	}
+	st.lumTex = tex;
+
+	D3D11_TEXTURE2D_DESC sd = td;
+	sd.Usage = D3D11_USAGE_STAGING;
+	sd.BindFlags = 0;
+	sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	for (int i = 0; i < 2; ++i) {
+		hr = st.device->CreateTexture2D(&sd, nullptr, &st.lumStaging[i]);
+		if (FAILED(hr) || !st.lumStaging[i]) {
+			log_msg(2, "lvr009c lumStaging[%d] create failed hr=0x%08x", i, (unsigned)hr);
+			return false;
+		}
+	}
+	log_msg(1, "lvr009c luminance targets built 64x64 RGBA32_FLOAT with 2-slot staging ring");
+	return true;
+}
+
 bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const float* lutR, uint32_t lutSize) {
 	State& st = g_state();
 	{
@@ -655,7 +734,7 @@ bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const floa
 			log_msg(2, "lvr009c D3D11CreateDevice failed hr=0x%08x", (unsigned)hr);
 			return false;
 		}
-		if (!build_shaders(st) || !build_lut_srvs(st, lutL, lutR, lutSize)) {
+		if (!build_shaders(st) || !build_lut_srvs(st, lutL, lutR, lutSize) || !build_lum_targets(st)) {
 			log_msg(2, "lvr009c shader/LUT build failed");
 			return false;
 		}
@@ -705,6 +784,17 @@ bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const floa
 				st.ctx->PSSetShaderResources(0, 3, ls);
 				st.ctx->Draw(3, 0);
 			}
+		}
+		{
+			ID3D11RenderTargetView* lrtv[1] = {st.lumRtv.Get()};
+			D3D11_VIEWPORT lvp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+			st.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+			st.ctx->OMSetRenderTargets(1, lrtv, nullptr);
+			st.ctx->RSSetViewports(1, &lvp);
+			st.ctx->PSSetShader(st.psLum.Get(), nullptr, 0);
+			ID3D11ShaderResourceView* ls[3] = {st.eyeSrv[0].Get(), nullptr, nullptr};
+			st.ctx->PSSetShaderResources(0, 3, ls);
+			st.ctx->Draw(3, 0);
 		}
 		ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
 		st.ctx->PSSetShaderResources(0, 3, nulls);
@@ -870,7 +960,7 @@ bool ensure_liquidvr_locked(State& st) {
 			return false;
 		}
 	}
-	HANDLE doneSem = CreateSemaphoreW(nullptr, 0, 4096, nullptr);
+	HANDLE doneSem = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	if (!doneSem) {
 		log_msg(2, "lvr009c CreateSemaphoreW failed");
 		for (int i = 0; i < 4; ++i) { fences[i]->Release(); surfaces[i]->Release(); }
@@ -895,6 +985,7 @@ bool ensure_liquidvr_locked(State& st) {
 	st.lvr.doneSem = doneSem;
 	st.lvr.panelW = panelW;
 	st.lvr.panelH = panelH;
+	log_msg(1, "lvr009c worker mode fixed vsync-lock");
 	std::thread(present_worker_main, w).detach();
 	log_msg(1, "lvr009c created 4 presentable surfaces pd={28,5,2,0,0} async-present-thread started");
 	st.lvr_ready.store(true);
@@ -902,35 +993,113 @@ bool ensure_liquidvr_locked(State& st) {
 	return true;
 }
 
+double pose_qpc_sec();static void mark_seq_done_locked(PresentWorker* w, uint64_t seq) {
+	w->doneRing[seq & 63] = true;
+	while (w->doneRing[(w->doneSeq + 1) & 63]) {
+		w->doneSeq++;
+		w->doneRing[w->doneSeq & 63] = false;
+	}
+}
+
+static void mark_submit_done_locked(PresentWorker* w, uint64_t seq) {
+	w->submitRing[seq & 63] = true;
+	while (w->submitRing[(w->submitDoneSeq + 1) & 63]) {
+		w->submitDoneSeq++;
+		w->submitRing[w->submitDoneSeq & 63] = false;
+	}
+}
+
+
 void present_worker_main(PresentWorker* w) {
+	BOOL prioOk = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+	log_msg(1, "lvr009c present worker priority TIME_CRITICAL ok=%d", prioOk ? 1 : 0);
+	uint64_t vsyncCbSent = 0;
+	uint64_t phCount = 0;
+	uint64_t lastNewItemSeq = 0;
+	double phPresentRemSum = 0.0, phPresentRemMin = 1e9, phPresentRemMax = -1e9;
+	double phVsyncRemSum = 0.0, phVsyncRemMin = 1e9, phVsyncRemMax = -1e9;
+	auto hasReady = [&]() {
+		for (int i = 0; i < 4; ++i) if (w->slotState[i] == 1) return true;
+		return false;
+	};
 	for (;;) {
 		int idx = -1;
+		bool isRePresent = false;
+		double itemTargetQpc = 0.0;
+		uint64_t itemSeq = 0;
 		{
 			std::unique_lock<std::mutex> lk(w->mtx);
-			w->cv.wait(lk, [&]() {
-				for (int i = 0; i < 4; ++i) if (w->slotState[i] == 1) return true;
-				return false;
-			});
-			for (int k = 0; k < 4; ++k) {
-				int j = (w->rr + k) & 3;
-				if (w->slotState[j] == 1) {
+			if (w->holdIdx < 0) {
+				if (!w->cv.wait_for(lk, std::chrono::milliseconds(5), hasReady)) continue;
+			} else {
+				w->cv.wait_for(lk, std::chrono::microseconds(1200), hasReady);
+			}
+			uint64_t bestSeq = ~0ULL;
+			for (int j = 0; j < 4; ++j) {
+				if (w->slotState[j] == 1 && w->slotSeq[j] < bestSeq) {
+					bestSeq = w->slotSeq[j];
 					idx = j;
-					w->rr = (j + 1) & 3;
-					w->slotState[idx] = 2;
-					break;
 				}
+			}
+			if (idx >= 0) {
+				w->slotState[idx] = 2;
+				itemTargetQpc = w->slotTargetQpc[idx];
+				itemSeq = w->slotSeq[idx];
+				int oldHold = w->holdIdx;
+				if (oldHold >= 0 && oldHold != idx && w->slotState[oldHold] == 4) w->slotState[oldHold] = 0;
+				w->holdIdx = idx;
+			} else if (w->holdIdx >= 0) {
+				idx = w->holdIdx;
+				isRePresent = true;
 			}
 		}
 		if (idx < 0) continue;
 		const auto t0 = std::chrono::steady_clock::now();
-		const ALVR_RESULT wr = w->fences[idx]->Wait(1000);
+		const ALVR_RESULT wr = isRePresent ? ALVR_OK : w->fences[idx]->Wait(1000);
 		const auto t1 = std::chrono::steady_clock::now();
+		const double qpcPrePresent = pose_qpc_sec();
 		const int pr = (wr == ALVR_OK) ? vcall<int32_t>(w->display, 15, w->surfaces[idx], kPresentModeVsync, w->fences[idx]) : -1;
 		const auto t2 = std::chrono::steady_clock::now();
+		if (!isRePresent) {
+			{
+				std::lock_guard<std::mutex> lk(w->mtx);
+				mark_submit_done_locked(w, itemSeq);
+			}
+			w->cv.notify_all();
+		}
 		const ALVR_RESULT wv = w->fences[idx]->Wait(100);
+		if (g_vsyncFn && wv == ALVR_OK) {
+			g_vsyncFn(0.0);
+			vsyncCbSent++;
+		}
+		const double qpcAfterVsync = pose_qpc_sec();
+		if (!isRePresent) {
+			const double targetQpc = itemTargetQpc;
+			if (targetQpc > 0.0) {
+				const double remPreMs = (targetQpc - qpcPrePresent) * 1000.0;
+				const double remVsMs = (targetQpc - qpcAfterVsync) * 1000.0;
+				phCount++;
+				phPresentRemSum += remPreMs;
+				phVsyncRemSum += remVsMs;
+				if (remPreMs < phPresentRemMin) phPresentRemMin = remPreMs;
+				if (remPreMs > phPresentRemMax) phPresentRemMax = remPreMs;
+				if (remVsMs < phVsyncRemMin) phVsyncRemMin = remVsMs;
+				if (remVsMs > phVsyncRemMax) phVsyncRemMax = remVsMs;
+			}
+			if (phCount >= 200) {
+				log_msg(1, "lvr009c phase n=%llu targetMinusPresentMs avg=%.3f (min=%.3f max=%.3f) targetMinusAfterVsyncMs avg=%.3f (min=%.3f max=%.3f) periodMs=%.3f vsyncCb=%llu",
+					(unsigned long long)phCount, phPresentRemSum / phCount, phPresentRemMin, phPresentRemMax,
+					phVsyncRemSum / phCount, phVsyncRemMin, phVsyncRemMax,
+					(qpcAfterVsync - qpcPrePresent) * 1000.0, (unsigned long long)vsyncCbSent);
+				phCount = 0;
+				phPresentRemSum = 0.0; phPresentRemMin = 1e9; phPresentRemMax = -1e9;
+				phVsyncRemSum = 0.0; phVsyncRemMin = 1e9; phVsyncRemMax = -1e9;
+			}
+		}
 		const auto t3 = std::chrono::steady_clock::now();
 		const double rMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		const double vMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+		const uint64_t doneItemSeq = itemSeq;
 		{
 			std::lock_guard<std::mutex> lk(w->mtx);
 			w->winDone++;
@@ -939,10 +1108,42 @@ void present_worker_main(PresentWorker* w) {
 			if (wr != ALVR_OK) w->winRenderErr++;
 			if (pr != ALVR_OK) w->winPresentErr++;
 			if (wv != ALVR_OK) w->winVsyncErr++;
-			w->slotState[idx] = 0;
+			if (!isRePresent) {
+				w->slotState[idx] = 4;
+				mark_seq_done_locked(w, doneItemSeq);
+				lastNewItemSeq = doneItemSeq;
+			} else {
+				w->winRePresents++;
+			}
+			uint32_t mis = 0, drop = 0;
+			if (w->lastFtQpc > 0.0) {
+				const double dt = qpcAfterVsync - w->lastFtQpc;
+				if (dt > 0.002 && dt < 0.05) {
+					const double tv = 1.0 / 120.0;
+					uint32_t k = static_cast<uint32_t>(dt / tv + 0.5);
+					if (k < 1) k = 1;
+					if (k > 1) { mis = 1; drop = k - 1; }
+				}
+			}
+			w->lastFtQpc = qpcAfterVsync;
+			w->winFtMis += mis;
+			w->winFtDrop += drop;
+			const uint64_t recSeq = isRePresent ? lastNewItemSeq : itemSeq;
+			if (recSeq > 0) {
+				auto& fe = w->ftRing[recSeq & 63];
+				if (fe.valid && fe.seq == recSeq) { fe.mis += mis; fe.drop += drop; }
+				else { fe.seq = recSeq; fe.mis = mis; fe.drop = drop; fe.valid = true; }
+			}
 		}
-		ReleaseSemaphore(w->doneSem, 1, nullptr);
+		w->cv.notify_all();
 	}
+}
+
+double pose_qpc_sec() {
+	static LARGE_INTEGER freq = []() { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
+	LARGE_INTEGER c{};
+	QueryPerformanceCounter(&c);
+	return static_cast<double>(c.QuadPart) / static_cast<double>(freq.QuadPart);
 }
 
 } // namespace
@@ -1085,6 +1286,11 @@ void SelfDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
 		std::array<LayerPerEye, 2> arr{perEye[0], perEye[1]};
 		st.queues.push_back(arr);
 	}
+	{
+		PoseProbeShared& ps = pose_shared();
+		ps.atomicLayerPredSec.store(static_cast<double>(perEye[0].flHmdPosePredictionTimeInSecondsFromNow), std::memory_order_relaxed);
+		ps.atomicLayerQpcSec.store(pose_qpc_sec(), std::memory_order_relaxed);
+	}
 	if (st.submitCalls <= 12) {
 		const auto& l = perEye[0];
 		const auto& r = perEye[1];
@@ -1146,29 +1352,22 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 	size_t layerCount = 0;
 	if (st.lvr_ready.load() && st.ctx) {
-		uint64_t firstSrcHandle = st.queues.empty() ? 0 : st.queues.front()[0].hTexture;
 		layerCount = render_eye_layers_to_targets(st);
-		if (GetFileAttributesA("C:/Temp/vp2-captures/lvr009_dump_req.txt") != INVALID_FILE_ATTRIBUTES) {
-			DeleteFileA("C:/Temp/vp2-captures/lvr009_dump_req.txt");
-			st.dumpCounter++;
-			char eyePath[256], srcPath[256];
-			snprintf(eyePath, sizeof(eyePath), "C:/Temp/vp2-captures/lvr009_dump_%02u_eye.bmp", st.dumpCounter);
-			snprintf(srcPath, sizeof(srcPath), "C:/Temp/vp2-captures/lvr009_dump_%02u_src.bmp", st.dumpCounter);
-			bool okEye = st.eyeTex[0] ? dump_tex_bmp(st.device.Get(), st.ctx.Get(), st.eyeTex[0].Get(), eyePath) : false;
-			ID3D11Texture2D* srcTex = find_texture_raw(st, firstSrcHandle);
-			bool okSrc = srcTex ? dump_tex_bmp(st.device.Get(), st.ctx.Get(), srcTex, srcPath) : false;
-			log_msg(1, "lvr009c DUMP #%u firstSrcHandle=0x%llx okEye=%d okSrc=%d (srcFound=%d)",
-				st.dumpCounter, (unsigned long long)firstSrcHandle, (int)okEye, (int)okSrc, (srcTex != nullptr));
-		}
 		ID3D11DeviceContext* ctx = st.ctx.Get();
 		int idx = static_cast<int>((st.presentCalls - 1) & 3u);
 		PresentWorker* w = st.lvr.worker;
 		bool claimed = false;
+		uint64_t myQueueSeq = 0;
 		if (w) {
 			std::lock_guard<std::mutex> wlk(w->mtx);
-			if (w->slotState[idx] == 0) {
-				w->slotState[idx] = 1;
-				claimed = true;
+			for (int k = 0; k < 4; ++k) {
+				int j = (idx + k) & 3;
+				if (w->slotState[j] == 0) {
+					idx = j;
+					w->slotState[idx] = 3;
+					claimed = true;
+					break;
+				}
 			}
 		}
 		if (claimed) {
@@ -1207,15 +1406,77 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
 		ctx->PSSetShaderResources(0, 3, nullSrvs);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr);
+
+		if (g_lumFn && st.lumTex && st.lumRtv && st.psLum && (st.presentCalls % 4 == 0)) {
+			const int slot = st.lumWriteIdx;
+			if (st.lumPending[slot]) {
+				D3D11_MAPPED_SUBRESOURCE ms{};
+				HRESULT mhr = ctx->Map(st.lumStaging[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
+				if (mhr == S_OK) {
+					const uint32_t stride = static_cast<uint32_t>(ms.RowPitch / sizeof(float));
+					double sumLum = 0.0, sumBright = 0.0;
+					const float* base = static_cast<const float*>(ms.pData);
+					for (uint32_t y = 0; y < 64; ++y) {
+						const float* row = base + y * stride;
+						for (uint32_t x = 0; x < 64; ++x) {
+							sumLum += row[x * 4 + 0];
+							sumBright += row[x * 4 + 1];
+						}
+					}
+					ctx->Unmap(st.lumStaging[slot].Get(), 0);
+					st.lumPending[slot] = false;
+					const double invN = 1.0 / (64.0 * 64.0);
+					float meanLum = static_cast<float>(sumLum * invN);
+					float brightFrac = static_cast<float>(sumBright * invN);
+					if (meanLum < 0.0f) meanLum = 0.0f;
+					if (brightFrac < 0.0f) brightFrac = 0.0f;
+					if (g_lumFn) g_lumFn(meanLum, brightFrac);
+				}
+			}
+			if (!st.lumPending[slot]) {
+				ID3D11RenderTargetView* lumRtvs[1] = {st.lumRtv.Get()};
+				D3D11_VIEWPORT lvp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+				ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+				ctx->OMSetRenderTargets(1, lumRtvs, nullptr);
+				ctx->RSSetViewports(1, &lvp);
+				ctx->PSSetShader(st.psLum.Get(), nullptr, 0);
+				ID3D11ShaderResourceView* lsrvs[3] = {st.eyeSrv[0].Get(), nullptr, nullptr};
+				ctx->PSSetShaderResources(0, 3, lsrvs);
+				ctx->Draw(3, 0);
+				ctx->PSSetShaderResources(0, 3, nullSrvs);
+				ctx->OMSetRenderTargets(0, nullptr, nullptr);
+				ctx->CopyResource(st.lumStaging[slot].Get(), st.lumTex.Get());
+				st.lumPending[slot] = true;
+				st.lumWriteIdx ^= 1;
+			}
+		}
 		ctx->Flush();
 
 		const ALVR_RESULT sfr = (st.lvr.deviceEx && st.lvr.fences[idx]) ? st.lvr.deviceEx->SubmitFence(0, st.lvr.fences[idx]) : ALVR_FAIL;
 		if (sfr == ALVR_OK) {
-			w->cv.notify_one();
+			{
+				std::lock_guard<std::mutex> wlk(w->mtx);
+				for (int j = 0; j < 4; ++j) {
+					if (j != idx && w->slotState[j] == 1) {
+						const uint64_t oldSeq = w->slotSeq[j];
+						w->slotState[j] = 0;
+						mark_seq_done_locked(w, oldSeq);
+						w->winSuperseded++;
+					}
+				}
+				w->slotSeq[idx] = ++w->queuedSeq;
+				w->slotTargetQpc[idx] = pose_shared().atomicLayerQpcSec.load(std::memory_order_relaxed) + pose_shared().atomicLayerPredSec.load(std::memory_order_relaxed);
+				myQueueSeq = w->slotSeq[idx];
+				w->slotState[idx] = 1;
+				st.lastQueuedSeq.store(myQueueSeq, std::memory_order_relaxed);
+			}
+			w->cv.notify_all();
 		} else {
-			std::lock_guard<std::mutex> wlk(w->mtx);
-			w->slotState[idx] = 0;
-			st.winFenceErr++;
+			{
+				std::lock_guard<std::mutex> wlk(w->mtx);
+				w->slotState[idx] = 0;
+				st.winFenceErr++;
+			}
 		}
 		} else {
 			st.queues.clear();
@@ -1245,7 +1506,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 	if (st.winPresents >= kWindowPresents) {
 		const double n = static_cast<double>(st.winPresents);
-		uint64_t wDone = 0, wRErr = 0, wPErr = 0, wVErr = 0;
+		uint64_t wDone = 0, wRErr = 0, wPErr = 0, wVErr = 0, wSuperseded = 0, wRePresents = 0, wFtMis = 0, wFtDrop = 0, wFtPend = 0;
 		double wRMs = 0.0, wVMs = 0.0;
 		if (st.lvr.worker) {
 			std::lock_guard<std::mutex> wlk(st.lvr.worker->mtx);
@@ -1255,25 +1516,36 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			wRErr = st.lvr.worker->winRenderErr;
 			wPErr = st.lvr.worker->winPresentErr;
 			wVErr = st.lvr.worker->winVsyncErr;
+			wSuperseded = st.lvr.worker->winSuperseded;
+			wRePresents = st.lvr.worker->winRePresents;
+			wFtMis = st.lvr.worker->winFtMis;
+			wFtDrop = st.lvr.worker->winFtDrop;
+			wFtPend = st.lvr.worker->ftPendQueries;
 			st.lvr.worker->winDone = 0;
 			st.lvr.worker->winRenderMs = 0.0;
 			st.lvr.worker->winVsyncMs = 0.0;
 			st.lvr.worker->winRenderErr = 0;
 			st.lvr.worker->winPresentErr = 0;
 			st.lvr.worker->winVsyncErr = 0;
+			st.lvr.worker->winSuperseded = 0;
+			st.lvr.worker->winRePresents = 0;
+			st.lvr.worker->winFtMis = 0;
+			st.lvr.worker->winFtDrop = 0;
+			st.lvr.worker->ftPendQueries = 0;
 		}
 		const double wn = wDone ? static_cast<double>(wDone) : 1.0;
-		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu throttled=%llu wDone=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d",
+		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu superseded=%llu throttled=%llu wDone=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d rePresents=%llu ftMis=%llu ftDrop=%llu ftPend=%llu",
 			st.winPresents, (void*)this, GetCurrentThreadId(),
 			static_cast<double>(st.winLayersSum) / n, st.winMultiLayerFrames, st.winZeroLayerPresents,
 			st.winPresentCpuMs / n, st.winPresentMaxMs, st.winPostCpuMs / n, st.winPostMaxMs,
-			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)st.winThrottledFrames,
+			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)wSuperseded, (unsigned long long)st.winThrottledFrames,
 			(unsigned long long)wDone, wRMs / wn, wVMs / wn, (unsigned long long)wRErr, (unsigned long long)wPErr, (unsigned long long)wVErr,
 			(unsigned long long)st.winSyncOk, (unsigned long long)st.winSyncTimeout,
 			(unsigned long long)st.winSyncOtherHr, st.lastSyncHr, (unsigned long long)st.winReleaseErr,
 			(unsigned long long)st.createCalls, (unsigned long long)st.submitCalls, (unsigned long long)st.presentCalls,
 			(unsigned long long)st.postCalls, (unsigned long long)st.getNextCalls, (unsigned long long)st.timingCalls,
-			st.sets.size(), (int)(st.lensEnabled && st.lutSrv[0] != nullptr));
+			st.sets.size(), (int)(st.lensEnabled && st.lutSrv[0] != nullptr),
+			(unsigned long long)wRePresents, (unsigned long long)wFtMis, (unsigned long long)wFtDrop, (unsigned long long)wFtPend);
 
 		st.winPresents = 0;
 		st.winLayersSum = 0;
@@ -1296,7 +1568,8 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 void SelfDirectMode::PostPresent(const Throttling_t* pThrottling) {
 	State& st = g_state();
-	HANDLE doneSem = nullptr;
+	PresentWorker* w = nullptr;
+	uint64_t seqToWait = 0;
 	{
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.postCalls++;
@@ -1304,12 +1577,13 @@ void SelfDirectMode::PostPresent(const Throttling_t* pThrottling) {
 			st.winThrottledFrames++;
 		}
 		if (st.lvr_ready.load()) {
-			doneSem = st.lvr.doneSem;
+			w = st.lvr.worker;
+			seqToWait = st.lastQueuedSeq.load(std::memory_order_relaxed);
 		}
 	}
-	if (!doneSem) return;
 	const auto t0 = std::chrono::steady_clock::now();
-	WaitForSingleObject(doneSem, 25);
+	(void)w;
+	(void)seqToWait;
 	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 	{
 		std::lock_guard<std::mutex> lk(st.mutex);
@@ -1320,14 +1594,50 @@ void SelfDirectMode::PostPresent(const Throttling_t* pThrottling) {
 
 void SelfDirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) {
 	State& st = g_state();
-	std::lock_guard<std::mutex> lk(st.mutex);
-	st.timingCalls++;
-	if (pFrameTiming) pFrameTiming->m_nReprojectionFlags = 0;
+	PresentWorker* w = nullptr;
+	uint64_t qseq = 0;
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.timingCalls++;
+		if (st.lvr_ready.load()) {
+			w = st.lvr.worker;
+			if (st.ftNextSeq == 0) st.ftNextSeq = 1;
+			qseq = st.ftNextSeq++;
+		}
+	}
+	if (!pFrameTiming) return;
+	if (pFrameTiming->m_nSize >= 20) {
+		uint32_t mis = 0, drop = 0;
+		if (w) {
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			const auto& fe = w->ftRing[qseq & 63];
+			if (fe.valid && fe.seq == qseq) {
+				mis = fe.mis;
+				drop = fe.drop;
+			} else {
+				w->ftPendQueries++;
+			}
+		}
+		pFrameTiming->m_nNumFramePresents = 1;
+		pFrameTiming->m_nNumMisPresented = mis;
+		pFrameTiming->m_nNumDroppedFrames = drop;
+	}
+	pFrameTiming->m_nReprojectionFlags = 0;
 }
 
 // ---------- C exports for Rust driver loader ----------
 
 extern "C" {
+
+__declspec(dllexport) void __cdecl lvr009_set_vsync_callback(VsyncFn cb) {
+	g_vsyncFn = cb;
+	log_msg(1, "lvr009c vsync callback registered enabled=%d", g_vsyncFn ? 1 : 0);
+}
+
+__declspec(dllexport) void __cdecl lvr009_set_luminance_callback(LumFn cb) {
+	g_lumFn = cb;
+	if (g_logFn) log_msg(1, "lvr009c luminance callback registered");
+}
 
 __declspec(dllexport) void* __cdecl lvr009_create(
 	const float* lutL,
@@ -1339,12 +1649,13 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 	LogFn logFn)
 {
 	g_logFn = logFn;
+	log_msg(1, "lvr009c luminance callback present=%d", g_lumFn ? 1 : 0);
 	State& st = g_state();
 	{
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag ca-lens-1");
+	log_msg(1, "lvr009c build-tag vsync-lock-1");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 
