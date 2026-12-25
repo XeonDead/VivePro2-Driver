@@ -50,6 +50,7 @@ using PoseFn = int(__cdecl*)(float predSeconds, float* outMat12, float* outMeta6
 PoseFn g_poseFn = nullptr;
 float g_atwParam = 0.0f;
 std::atomic<int> g_hpDeviceEnabled{1};
+std::atomic<int> g_htcVsyncEnabled{1};
 std::atomic<double> g_lastVsFenceQpc{0.0};
 
 void log_msg(int level, const char* fmt, ...) {
@@ -243,7 +244,12 @@ struct PresentWorker {
 	uint64_t queuedSeq = 0;
 	double vsyncPeriodSec = 1.0 / 120.0;
 	uint64_t winDone = 0;
+	uint64_t winAlvrPresents = 0;
 	uint64_t winSuperseded = 0;
+	ALVRFence* presentFence = nullptr;
+	HANDLE vsyncEvent = nullptr;
+	int vsyncEventOk = 0;
+	int htcVsync = 1;
 	int holdIdx = -1;
 	uint64_t winRePresents = 0;
 	double lastFtQpc = 0.0;
@@ -1076,36 +1082,60 @@ bool ensure_liquidvr_locked(State& st) {
 	log_msg(1, "lvr009c GetDisplayMode ret=%d source=%ux%u clock=%llu panel=%ux%u",
 		gmr, dm.sourceW, dm.sourceH, (unsigned long long)dm.pixelClockKHz, panelW, panelH);
 
-	PresentSurfaceDesc pd{28u, 5u, 2u, 0u, 0u};
 	ComPtr<ID3D11RenderTargetView> rtvs[4];
 	ALVRSurface* surfaces[4] = {nullptr, nullptr, nullptr, nullptr};
 	resize_eye_targets(st, panelW / 2, panelH);
-	for (int i = 0; i < 4; ++i) {
-		int sr = vcall<int32_t>(display, 13, &pd, &surfaces[i]);
-		if (sr != ALVR_OK || !surfaces[i]) {
-			log_msg(2, "lvr009c CreatePresentableSurface %d ret=%d", i, sr);
-			for (int j = 0; j <= i; ++j) if (surfaces[j]) surfaces[j]->Release();
-			release_iface(display);
-			deviceEx->Release();
-			return false;
+	const bool wantHtc = g_htcVsyncEnabled.load() != 0;
+	const PresentSurfaceDesc pdCandidates[2] = {
+		wantHtc ? PresentSurfaceDesc{28u, 7u, 3u, 0u, 0u} : PresentSurfaceDesc{28u, 5u, 2u, 0u, 0u},
+		PresentSurfaceDesc{28u, 5u, 2u, 0u, 0u}
+	};
+	bool surfacesOk = false;
+	int usedPdIdx = 0;
+	for (int cand = 0; cand < 2 && !surfacesOk; ++cand) {
+		if (cand == 1 && pdCandidates[0].surfaceFlags == pdCandidates[1].surfaceFlags && pdCandidates[0].apiSupport == pdCandidates[1].apiSupport) break;
+		surfacesOk = true;
+		for (int j = 0; j < 4; ++j) { surfaces[j] = nullptr; rtvs[j].Reset(); }
+		const PresentSurfaceDesc& pd = pdCandidates[cand];
+		for (int i = 0; i < 4; ++i) {
+			int sr = vcall<int32_t>(display, 13, &pd, &surfaces[i]);
+			if (sr != ALVR_OK || !surfaces[i]) {
+				log_msg(2, "lvr009c CreatePresentableSurface cand=%d %d ret=%d pd={%u,%u,%u,%u,%u}",
+					cand, i, sr, pd.format, pd.surfaceFlags, pd.apiSupport, pd.field3, pd.field4);
+				surfacesOk = false;
+				break;
+			}
+			ALVRResourceD3D11 res{nullptr};
+			int gr = surfaces[i]->GetApiResource(ALVR_RENDER_API_D3D11, &res);
+			D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+			rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+			rtvDesc.Texture2D.MipSlice = 0;
+			HRESULT rhr = (gr == ALVR_OK && res.pResource)
+				? st.device->CreateRenderTargetView(res.pResource, &rtvDesc, &rtvs[i]) : E_FAIL;
+			if (res.pResource) res.pResource->Release();
+			if (FAILED(rhr) || !rtvs[i]) {
+				log_msg(2, "lvr009c CreateRenderTargetView cand=%d %d failed hr=0x%08x", cand, i, (unsigned)rhr);
+				surfacesOk = false;
+				break;
+			}
 		}
-		ALVRResourceD3D11 res{nullptr};
-		int gr = surfaces[i]->GetApiResource(ALVR_RENDER_API_D3D11, &res);
-		D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
-		rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-		rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-		rtvDesc.Texture2D.MipSlice = 0;
-		HRESULT rhr = (gr == ALVR_OK && res.pResource)
-			? st.device->CreateRenderTargetView(res.pResource, &rtvDesc, &rtvs[i]) : E_FAIL;
-		if (res.pResource) res.pResource->Release();
-		if (FAILED(rhr) || !rtvs[i]) {
-			log_msg(2, "lvr009c CreateRenderTargetView %d failed hr=0x%08x", i, (unsigned)rhr);
-			for (int j = 0; j <= i; ++j) if (surfaces[j]) surfaces[j]->Release();
-			release_iface(display);
-			deviceEx->Release();
-			return false;
+		if (surfacesOk) {
+			usedPdIdx = cand;
+		} else {
+			for (int j = 0; j < 4; ++j) {
+				if (surfaces[j]) { surfaces[j]->Release(); surfaces[j] = nullptr; }
+				rtvs[j].Reset();
+			}
 		}
 	}
+	if (!surfacesOk) {
+		log_msg(2, "lvr009c all presentable surface descriptors failed");
+		release_iface(display);
+		deviceEx->Release();
+		return false;
+	}
+	log_msg(1, "lvr009c surfaces created with pdCand=%d htcDesc=%d", usedPdIdx, (pdCandidates[usedPdIdx].surfaceFlags == 7 && pdCandidates[usedPdIdx].apiSupport == 3) ? 1 : 0);
 
 	ALVRFence* fences[4] = {nullptr, nullptr, nullptr, nullptr};
 	for (int i = 0; i < 4; ++i) {
@@ -1118,8 +1148,27 @@ bool ensure_liquidvr_locked(State& st) {
 			return false;
 		}
 	}
+	ALVRFence* presentFence = nullptr;
+	ALVR_RESULT pfr = deviceEx->CreateFence(&presentFence);
+	log_msg(1, "lvr009c dedicated CreateFence presentFence ret=%d fence=%p", (int)pfr, (void*)presentFence);
+	HANDLE vsEv = nullptr;
+	int vsEvOk = 0;
+	if (g_htcVsyncEnabled.load()) {
+		vsEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (vsEv) {
+			int vsr = vcall<int32_t>(display, 21, vsEv, 0u, static_cast<uint8_t>(1));
+			vsEvOk = (vsr == ALVR_OK);
+			log_msg(1, "lvr009c SetOsEventOnVsync(hEvent=%p, 0, true) ret=%d ok=%d", (void*)vsEv, vsr, vsEvOk);
+			if (!vsEvOk) { CloseHandle(vsEv); vsEv = nullptr; }
+		}
+	}
 	PresentWorker* w = new PresentWorker();
 	w->display = display;
+	w->presentFence = (pfr == ALVR_OK && presentFence) ? presentFence : nullptr;
+	w->vsyncEvent = vsEv;
+	w->vsyncEventOk = vsEvOk;
+	w->htcVsync = (g_htcVsyncEnabled.load() && vsEvOk) ? 1 : 0;
+	log_msg(1, "lvr009c htcVsync active=%d", w->htcVsync);
 	{
 		const uint32_t htotal = dm.hActive + dm.hBlank;
 		const uint32_t vtotal = dm.vActive + dm.vBlank;
@@ -1143,7 +1192,7 @@ bool ensure_liquidvr_locked(State& st) {
 	st.lvr.panelH = panelH;
 	log_msg(1, "lvr009c worker mode fixed vsync-lock");
 	std::thread(present_worker_main, w).detach();
-	log_msg(1, "lvr009c created 4 presentable surfaces pd={28,5,2,0,0} async-present-thread started");
+	log_msg(1, "lvr009c created 4 presentable surfaces async-present-thread started htcVsync=%d", w->htcVsync);
 	st.lvr_ready.store(true);
 	log_msg(1, "lvr009c LiquidVR ready for 009 Present on attempt %u", st.lvr_attempts);
 	return true;
@@ -1151,9 +1200,132 @@ bool ensure_liquidvr_locked(State& st) {
 
 double pose_qpc_sec();
 
+double targetMinusSumMsSafe(double sumMs, uint32_t n) {
+	return n ? sumMs / static_cast<double>(n) : 0.0;
+}
+
+void present_worker_htc_vsync_loop(PresentWorker* w) {
+	uint64_t tickCount = 0, vsTimeoutCount = 0;
+	double logWindowStartQpc = pose_qpc_sec(), prevTickQpc = 0.0;
+	double minDtMs = 1e9, maxDtMs = 0.0, targetMinusSumMs = 0.0;
+	uint32_t targetMinusCount = 0;
+
+	for (;;) {
+		DWORD wrEv = WaitForSingleObject(w->vsyncEvent, 50);
+		const double qpcVs = pose_qpc_sec();
+		if (wrEv != WAIT_OBJECT_0) {
+			++vsTimeoutCount;
+			log_msg(2, "lvr009c htc-vsync event wait non-object ret=0x%lx totalTimeouts=%llu", (unsigned long)wrEv, (unsigned long long)vsTimeoutCount);
+		}
+		++tickCount;
+
+		if (g_vsyncFn) g_vsyncFn(0.0);
+		g_lastVsFenceQpc.store(qpcVs, std::memory_order_relaxed);
+
+		if (prevTickQpc > 0.0) {
+			const double dtMs = (qpcVs - prevTickQpc) * 1000.0;
+			if (dtMs < minDtMs) minDtMs = dtMs;
+			if (dtMs > maxDtMs) maxDtMs = dtMs;
+		}
+		prevTickQpc = qpcVs;
+
+		int idx = -1;
+		bool isRePresent = false;
+		double itemTargetQpc = 0.0;
+		{
+			std::lock_guard<std::mutex> lk(w->mtx);
+			uint64_t bestSeq = ~0ULL;
+			for (int j = 0; j < 4; ++j) {
+				if (w->slotState[j] == 1 && w->slotSeq[j] < bestSeq) {
+					bestSeq = w->slotSeq[j];
+					idx = j;
+				}
+			}
+			if (idx >= 0) {
+				w->slotState[idx] = 2;
+				itemTargetQpc = w->slotTargetQpc[idx];
+				int oldHold = w->holdIdx;
+				if (oldHold >= 0 && oldHold != idx && w->slotState[oldHold] == 4) w->slotState[oldHold] = 0;
+				w->holdIdx = idx;
+			} else if (w->holdIdx >= 0) {
+				idx = w->holdIdx;
+				isRePresent = true;
+			}
+		}
+
+		if (!isRePresent && itemTargetQpc > 0.0) {
+			targetMinusSumMs += (itemTargetQpc - qpcVs) * 1000.0;
+			++targetMinusCount;
+		}
+
+		if (idx >= 0) {
+			const auto t0 = std::chrono::steady_clock::now();
+			const ALVR_RESULT wr = isRePresent ? ALVR_OK : w->fences[idx]->Wait(1000);
+			const auto t1 = std::chrono::steady_clock::now();
+			ALVRFence* pf = w->presentFence ? w->presentFence : w->fences[idx];
+			const int pr = (wr == ALVR_OK) ? vcall<int32_t>(w->display, 15, w->surfaces[idx], kPresentModeVsync, pf) : -1;
+			ALVR_RESULT pw = ALVR_OK;
+			if (pr == ALVR_OK && w->presentFence) pw = pf->Wait(2000);
+			const auto t3 = std::chrono::steady_clock::now();
+			const double rMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+			const double vMs = std::chrono::duration<double, std::milli>(t3 - t1).count();
+
+			std::lock_guard<std::mutex> lk(w->mtx);
+			w->winDone++;
+			w->winLoopTotal++;
+			w->winAlvrPresents++;
+			w->winRenderMs += rMs;
+			w->winVsyncMs += vMs;
+			if (wr != ALVR_OK) w->winRenderErr++;
+			if (pr != ALVR_OK) w->winPresentErr++;
+			if (pw != ALVR_OK) w->winVsyncErr++;
+			if (!isRePresent) w->slotState[idx] = 4;
+			else w->winRePresents++;
+		} else {
+			std::lock_guard<std::mutex> lk(w->mtx);
+			w->winDone++;
+			w->winLoopTotal++;
+		}
+
+		{
+			std::lock_guard<std::mutex> lk(w->mtx);
+			uint32_t mis = 0, drop = 0;
+			if (w->lastFtQpc > 0.0) {
+				const double dt = qpcVs - w->lastFtQpc;
+				if (dt > 0.002 && dt < 0.05) {
+					const double tv = w->vsyncPeriodSec;
+					uint32_t k = static_cast<uint32_t>(dt / tv + 0.5);
+					if (k < 1) k = 1;
+					if (k > 1) { mis = 1; drop = k - 1; }
+				}
+			}
+			w->lastFtQpc = qpcVs;
+			w->lastMis = mis;
+			w->lastDrop = drop;
+			w->winFtMis += mis;
+			w->winFtDrop += drop;
+		}
+
+		if (tickCount % 200 == 0) {
+			const double nowQpc = pose_qpc_sec();
+			const double el = nowQpc - logWindowStartQpc;
+			const double rateHz = el > 0.0 ? 199.0 / el : 0.0;
+			log_msg(1, "lvr009c htc-vsync ticks n=200 rateHz=%.2f dtMsMin=%.3f dtMsMax=%.3f timeouts=%llu targetMinusVsAvgMs=%.3f (n=%u)",
+				rateHz, minDtMs, maxDtMs, (unsigned long long)vsTimeoutCount,
+				targetMinusSumMsSafe(targetMinusSumMs, targetMinusCount), targetMinusCount);
+			logWindowStartQpc = nowQpc;
+			minDtMs = 1e9; maxDtMs = 0.0; targetMinusSumMs = 0.0; targetMinusCount = 0;
+		}
+	}
+}
+
 void present_worker_main(PresentWorker* w) {
 	BOOL prioOk = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 	log_msg(1, "lvr009c present worker priority TIME_CRITICAL ok=%d", prioOk ? 1 : 0);
+	if (w->htcVsync && w->vsyncEventOk) {
+		present_worker_htc_vsync_loop(w);
+		return;
+	}
 	uint64_t vsyncCbSent = 0;
 	uint64_t phCount = 0;
 	double phPresentRemSum = 0.0, phPresentRemMin = 1e9, phPresentRemMax = -1e9;
@@ -1724,7 +1896,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 	if (st.winPresents >= kWindowPresents) {
 		const double n = static_cast<double>(st.winPresents);
-		uint64_t wDone = 0, wRErr = 0, wPErr = 0, wVErr = 0, wSuperseded = 0, wRePresents = 0, wFtMis = 0, wFtDrop = 0, wFtPend = 0;
+		uint64_t wDone = 0, wRErr = 0, wPErr = 0, wVErr = 0, wSuperseded = 0, wRePresents = 0, wFtMis = 0, wFtDrop = 0, wFtPend = 0, wAlvrPres = 0;
 		double wRMs = 0.0, wVMs = 0.0;
 		if (st.lvr.worker) {
 			std::lock_guard<std::mutex> wlk(st.lvr.worker->mtx);
@@ -1739,7 +1911,9 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			wFtMis = st.lvr.worker->winFtMis;
 			wFtDrop = st.lvr.worker->winFtDrop;
 			wFtPend = st.lvr.worker->ftPendQueries;
+			wAlvrPres = st.lvr.worker->winAlvrPresents;
 			st.lvr.worker->winDone = 0;
+			st.lvr.worker->winAlvrPresents = 0;
 			st.lvr.worker->winRenderMs = 0.0;
 			st.lvr.worker->winVsyncMs = 0.0;
 			st.lvr.worker->winRenderErr = 0;
@@ -1752,12 +1926,12 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			st.lvr.worker->ftPendQueries = 0;
 		}
 		const double wn = wDone ? static_cast<double>(wDone) : 1.0;
-		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu superseded=%llu throttled=%llu wDone=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d rePresents=%llu ftMis=%llu ftDrop=%llu ftPend=%llu atwN=%llu atwAngleDeg=%.3f atwMaxDeg=%.3f atwPosMm=%.2f atwVelDps=%.2f atwPredMs=%.2f",
+		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu superseded=%llu throttled=%llu wDone=%llu wAlvrPres=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d rePresents=%llu ftMis=%llu ftDrop=%llu ftPend=%llu atwN=%llu atwAngleDeg=%.3f atwMaxDeg=%.3f atwPosMm=%.2f atwVelDps=%.2f atwPredMs=%.2f",
 			st.winPresents, (void*)this, GetCurrentThreadId(),
 			static_cast<double>(st.winLayersSum) / n, st.winMultiLayerFrames, st.winZeroLayerPresents,
 			st.winPresentCpuMs / n, st.winPresentMaxMs, st.winPostCpuMs / n, st.winPostMaxMs,
 			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)wSuperseded, (unsigned long long)st.winThrottledFrames,
-			(unsigned long long)wDone, wRMs / wn, wVMs / wn, (unsigned long long)wRErr, (unsigned long long)wPErr, (unsigned long long)wVErr,
+			(unsigned long long)wDone, (unsigned long long)wAlvrPres, wRMs / wn, wVMs / wn, (unsigned long long)wRErr, (unsigned long long)wPErr, (unsigned long long)wVErr,
 			(unsigned long long)st.winSyncOk, (unsigned long long)st.winSyncTimeout,
 			(unsigned long long)st.winSyncOtherHr, st.lastSyncHr, (unsigned long long)st.winReleaseErr,
 			(unsigned long long)st.createCalls, (unsigned long long)st.submitCalls, (unsigned long long)st.presentCalls,
@@ -1848,6 +2022,10 @@ __declspec(dllexport) void __cdecl lvr009_set_hp_device(int enabled) {
 	g_hpDeviceEnabled.store(enabled);
 }
 
+__declspec(dllexport) void __cdecl lvr009_set_htc_vsync(int enabled) {
+	g_htcVsyncEnabled.store(enabled);
+}
+
 __declspec(dllexport) void __cdecl lvr009_set_luminance_callback(LumFn cb) {
 	g_lumFn = cb;
 	if (g_logFn) log_msg(1, "lvr009c luminance callback registered");
@@ -1869,7 +2047,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag hp3d-1");
+	log_msg(1, "lvr009c build-tag htc-vsync-1");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 

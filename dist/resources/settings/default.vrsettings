@@ -17,6 +17,7 @@
 		"autoBrightness": true,
 		"liquidvr009RealVsync": true,
 		"liquidvr009Atw": 1.0,
-		"liquidvr009HpDevice": true
+		"liquidvr009HpDevice": true,
+		"liquidvr009HtcVsync": true
 	}
 }
