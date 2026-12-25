@@ -9,6 +9,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -34,6 +35,8 @@
 #include "openvr_driver.h"
 #pragma warning(pop)
 #include "LiquidVR.h"
+#include "../vsync-core/timing_core.hpp"
+#include "../vsync-core/panel_backend.hpp"
 
 using Microsoft::WRL::ComPtr;
 using LayerPerEye = vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t;
@@ -51,7 +54,12 @@ PoseFn g_poseFn = nullptr;
 float g_atwParam = 0.0f;
 std::atomic<int> g_hpDeviceEnabled{1};
 std::atomic<int> g_htcVsyncEnabled{1};
+std::atomic<int> g_pipelineV2Enabled{1};
+std::atomic<double> g_vsyncToPhotonsCfgSec{0.0004};
+std::atomic<double> g_photonsToVblankCfgSec{0.007924};
 std::atomic<double> g_lastVsFenceQpc{0.0};
+std::atomic<double> g_lastCompQpcSec{0.0};
+std::atomic<double> g_v2DrawPhaseSec{0.001};
 
 void log_msg(int level, const char* fmt, ...) {
 	char buf[2048];
@@ -250,6 +258,8 @@ struct PresentWorker {
 	HANDLE vsyncEvent = nullptr;
 	int vsyncEventOk = 0;
 	int htcVsync = 1;
+	int pipelineV2 = 0;
+	vp2core::TimingLedger ledger;
 	int holdIdx = -1;
 	uint64_t winRePresents = 0;
 	double lastFtQpc = 0.0;
@@ -310,6 +320,8 @@ struct State {
 	ComPtr<ID3D11RasterizerState> rs;
 	ComPtr<ID3D11SamplerState> sampler;
 	ComPtr<ID3D11BlendState> blend;
+	ComPtr<ID3D11BlendState> blendOpaque;
+	ComPtr<ID3D11BlendState> blendPremul;
 	ComPtr<ID3D11Buffer> boundsCb;
 
 	ComPtr<ID3D11Texture2D> eyeTex[2];
@@ -330,6 +342,11 @@ struct State {
 	double atwMatL[16] = {1.0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 	float atwMatF[2][20] = {{1.0f,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,1.0f,0,0,0},{1.0f,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,1.0f,0,0,0}};
 	bool atwReady[2] = {false, false};
+	float lastLayerPose[2][12] = {};
+	float lastLayerProj[2][16] = {};
+	std::atomic<uint64_t> sceneVersion{0};
+	bool hasSceneComposite = false;
+	double lastLumQpcSec = 0.0;
 	bool atwAngleOk[2] = {false, false};
 	double lastSubmitQpcSec = 0.0;
 	uint64_t winAtwN = 0, atwDiagLogged = 0;
@@ -342,9 +359,6 @@ struct State {
 	ComPtr<ID3D11Texture2D> lutCaTex[2];
 	ComPtr<ID3D11ShaderResourceView> lutCaSrv[2];
 	bool lensEnabled = true;
-	int layerMode = 0;
-	uint32_t layerModeNextCheck = 0;
-	uint32_t dumpCounter = 0;
 
 	std::atomic<bool> d3d_ready{false};
 	std::atomic<bool> lvr_ready{false};     // surfaces + fence ready (set before warm-up completes)
@@ -606,6 +620,22 @@ bool build_shaders(State& st) {
 	bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 	hr = st.device->CreateBlendState(&bld, &st.blend);
 	if (FAILED(hr)) { log_msg(2, "lvr009c CreateBlendState failed hr=0x%08x", (unsigned)hr); return false; }
+	D3D11_BLEND_DESC bldOp{};
+	bldOp.RenderTarget[0].BlendEnable = FALSE;
+	bldOp.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	hr = st.device->CreateBlendState(&bldOp, &st.blendOpaque);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateBlendState opaque failed hr=0x%08x", (unsigned)hr); return false; }
+	D3D11_BLEND_DESC bldPm{};
+	bldPm.RenderTarget[0].BlendEnable = TRUE;
+	bldPm.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+	bldPm.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+	bldPm.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+	bldPm.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+	bldPm.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+	bldPm.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	bldPm.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	hr = st.device->CreateBlendState(&bldPm, &st.blendPremul);
+	if (FAILED(hr)) { log_msg(2, "lvr009c CreateBlendState premul failed hr=0x%08x", (unsigned)hr); return false; }
 
 	D3D11_BUFFER_DESC cbd{};
 	cbd.ByteWidth = 16; cbd.Usage = D3D11_USAGE_DEFAULT; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -719,6 +749,28 @@ uint32_t owner_pid_for_handle(const State& st, uint64_t handle) {
 	return 0;
 }
 
+static bool is_compositor_pid(State& st, uint32_t pid) {
+	if (pid == 0) return false;
+	auto it = st.pidIsCompCache.find(pid);
+	if (it != st.pidIsCompCache.end()) return it->second;
+	bool isComp = false;
+	HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (hp) {
+		char path[512] = {};
+		DWORD sz = sizeof(path);
+		using QfpiFn = BOOL(WINAPI*)(HANDLE, DWORD, LPSTR, PDWORD);
+		static QfpiFn qfpi = reinterpret_cast<QfpiFn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryFullProcessImageNameA"));
+		if (qfpi && qfpi(hp, 0, path, &sz)) {
+			const char* base = strrchr(path, '\\');
+			base = base ? base + 1 : path;
+			isComp = (_stricmp(base, "vrcompositor.exe") == 0);
+		}
+		CloseHandle(hp);
+	}
+	st.pidIsCompCache[pid] = isComp;
+	return isComp;
+}
+
 size_t render_eye_layers_to_targets(State& st) {
 	auto layers = std::move(st.queues);
 	st.queues.clear();
@@ -741,27 +793,21 @@ size_t render_eye_layers_to_targets(State& st) {
 	ID3D11Buffer* cbs[1] = {st.boundsCb.Get()};
 	ctx->PSSetConstantBuffers(0, 1, cbs);
 
-	std::vector<size_t> order;
-	for (size_t i = 0; i < layers.size(); ++i) order.push_back(i);
-	if (st.layerMode == 1) {
-		std::reverse(order.begin(), order.end());
-	} else if (st.layerMode == 2 && order.size() > 1) {
-		order.resize(1);
-	} else if (st.layerMode == 3 && order.size() > 1) {
-		order.erase(order.begin(), order.end() - 1);
-	}
-
-	bool sampleLog = (st.presentCalls % 120 == 1);
+	const bool sampleLog = (st.presentCalls % 120 == 1);
 	for (int e = 0; e < 2; ++e) {
 		ctx->OMSetRenderTargets(1, st.eyeRtv[e].GetAddressOf(), nullptr);
 		ctx->RSSetViewports(1, &vp);
 		ctx->ClearRenderTargetView(st.eyeRtv[e].Get(), black);
 		ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
-		for (size_t li : order) {
+		size_t drawnInEye = 0;
+		for (size_t li = 0; li < layers.size(); ++li) {
+			const uint32_t lpid = owner_pid_for_handle(st, layers[li][0].hTexture);
+			const bool layerOpaque = (!is_compositor_pid(st, lpid) && drawnInEye == 0);
+			ctx->OMSetBlendState(layerOpaque ? st.blendOpaque.Get() : st.blend.Get(), nullptr, 0xffffffffu);
 			const LayerPerEye& ly = layers[li][e];
 			ComPtr<ID3D11ShaderResourceView> srv = find_layer_srv(st, ly.hTexture);
 			if (!srv) {
-				if (sampleLog && li < 3) log_msg(2, "lvr009c layer[%zu] eye %d MISSING srv handle=0x%llx", li, e, (unsigned long long)ly.hTexture);
+				if (sampleLog) log_msg(2, "lvr009c layer[%zu] eye %d MISSING srv handle=0x%llx", li, e, (unsigned long long)ly.hTexture);
 				continue;
 			}
 			float b[4] = {ly.bounds.uMin, ly.bounds.vMin, ly.bounds.uMax, ly.bounds.vMax};
@@ -769,17 +815,149 @@ size_t render_eye_layers_to_targets(State& st) {
 			ID3D11ShaderResourceView* srvs[1] = {srv.Get()};
 			ctx->PSSetShaderResources(0, 1, srvs);
 			ctx->Draw(3, 0);
-			if (sampleLog && e == 0 && li < 3) {
-				log_msg(1, "lvr009c draw layer[%zu] L hTex=0x%llx srcPid=%u bounds=(%.3f,%.3f)-(%.3f,%.3f)",
-					li, (unsigned long long)ly.hTexture, owner_pid_for_handle(st, ly.hTexture),
-					ly.bounds.uMin, ly.bounds.vMin, ly.bounds.uMax, ly.bounds.vMax);
-			}
+			drawnInEye++;
 		}
 		ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
 		ctx->PSSetShaderResources(0, 2, nullSrvs);
 	}
 	return count;
 }
+
+
+void run_luminance_pass(State& st, bool timeScheduled) {
+	if (!g_lumFn || !st.lumTex || !st.lumRtv || !st.psLum) return;
+	bool due = false;
+	if (timeScheduled) {
+		const double nowQ = pose_qpc_sec();
+		if (nowQ - st.lastLumQpcSec >= 0.033) { due = true; st.lastLumQpcSec = nowQ; }
+	} else {
+		due = (st.presentCalls % 4 == 0);
+	}
+	if (!due) return;
+
+	const int slot = st.lumWriteIdx;
+	if (st.lumPending[slot]) {
+		D3D11_MAPPED_SUBRESOURCE ms{};
+		HRESULT mhr = st.ctx->Map(st.lumStaging[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
+		if (mhr == S_OK) {
+			const uint32_t stride = static_cast<uint32_t>(ms.RowPitch / sizeof(float));
+			double sumLum = 0.0, sumBright = 0.0;
+			const float* base = static_cast<const float*>(ms.pData);
+			for (uint32_t y = 0; y < 64; ++y) {
+				const float* row = base + y * stride;
+				for (uint32_t x = 0; x < 64; ++x) {
+					sumLum += row[x * 4 + 0];
+					sumBright += row[x * 4 + 1];
+				}
+			}
+			st.ctx->Unmap(st.lumStaging[slot].Get(), 0);
+			st.lumPending[slot] = false;
+			const double invN = 1.0 / (64.0 * 64.0);
+			float meanLum = static_cast<float>(sumLum * invN);
+			float brightFrac = static_cast<float>(sumBright * invN);
+			if (meanLum < 0.0f) meanLum = 0.0f;
+			if (brightFrac < 0.0f) brightFrac = 0.0f;
+			g_lumFn(meanLum, brightFrac);
+		}
+	}
+	if (!st.lumPending[slot]) {
+		ID3D11RenderTargetView* lumRtvs[1] = {st.lumRtv.Get()};
+		D3D11_VIEWPORT lvp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+		st.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+		st.ctx->OMSetRenderTargets(1, lumRtvs, nullptr);
+		st.ctx->RSSetViewports(1, &lvp);
+		st.ctx->PSSetShader(st.psLum.Get(), nullptr, 0);
+		ID3D11ShaderResourceView* lsrvs[3] = {st.eyeSrv[0].Get(), nullptr, nullptr};
+		st.ctx->PSSetShaderResources(0, 3, lsrvs);
+		st.ctx->Draw(3, 0);
+		ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+		st.ctx->PSSetShaderResources(0, 3, nulls);
+		st.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		st.ctx->CopyResource(st.lumStaging[slot].Get(), st.lumTex.Get());
+		st.lumPending[slot] = true;
+		st.lumWriteIdx ^= 1;
+	}
+}
+
+bool compute_atw_matrices_for_target(const float refPose[2][12], const float refProj[2][16],
+	const float curMat[12], bool poseValid, float atwParam, float outMatF[2][20], float& outAngleDeg)
+{
+	bool okBoth = true;
+	float firstAngleDeg = 0.0f;
+	for (int e = 0; e < 2; ++e) {
+		float Rr[9], Rc[9];
+		for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+			Rr[r * 3 + c] = refPose[e][r * 4 + c];
+			Rc[r * 3 + c] = curMat[r * 4 + c];
+		}
+		float Mrel[9];
+		for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+			Mrel[i * 3 + j] = Rr[0 * 3 + i] * Rc[j] + Rr[1 * 3 + i] * Rc[3 + j] + Rr[2 * 3 + i] * Rc[6 + j];
+		}
+		const float ct = std::max(-1.0f, std::min(1.0f, (Mrel[0] + Mrel[4] + Mrel[8] - 1.0f) * 0.5f));
+		float angleDeg = std::acos(ct) * 57.2957795f;
+		if (!std::isfinite(angleDeg)) angleDeg = 0.0f;
+		if (e == 0) firstAngleDeg = angleDeg;
+		float P[16], invP[16], cold4[16], invCold[16], cnew4[16], Mvd[16];
+		for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+			P[r * 4 + c] = refProj[e][r * 4 + c];
+			cold4[r * 4 + c] = (r < 3) ? refPose[e][r * 4 + c] : ((r == 3 && c == 3) ? 1.0f : 0.0f);
+			cnew4[r * 4 + c] = (r < 3) ? curMat[r * 4 + c] : ((c == 3) ? 1.0f : 0.0f);
+		}
+		const bool angleOk = std::isfinite(angleDeg) && angleDeg <= 15.0f;
+		mat4_identity(invP);
+		if (mat4_inverse(P, invP) && mat4_inverse(cold4, invCold) && poseValid && angleOk) {
+			mat4_mul(invCold, cnew4, Mvd);
+			float Rmvd[9];
+			for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) Rmvd[r * 3 + c] = Mvd[r * 4 + c];
+			float Rs[9];
+			mat3_scaled_rotation(Rmvd, atwParam, Rs);
+			const float sStr = std::max(0.0f, std::min(1.0f, atwParam));
+			float T[16]; mat4_identity(T);
+			for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) T[r * 4 + c] = Rs[r * 3 + c];
+			T[3] = sStr * Mvd[3];
+			T[7] = sStr * Mvd[7];
+			T[11] = sStr * Mvd[11];
+			float Ti[16], C[16];
+			mat4_mul(T, invP, Ti);
+			mat4_mul(P, Ti, C);
+			std::memcpy(outMatF[e], C, 16 * sizeof(float));
+			const float dRef = 2.5f;
+			float zNdc = (P[2 * 4 + 2] * (-dRef) + P[2 * 4 + 3]) / (P[3 * 4 + 2] * (-dRef));
+			if (!std::isfinite(zNdc)) zNdc = 1.0f;
+			outMatF[e][16] = zNdc;
+			outMatF[e][17] = outMatF[e][18] = outMatF[e][19] = 0.0f;
+		} else {
+			okBoth = false;
+			float I20[20]; mat4_identity(I20); I20[16] = 1.0f;
+			for (int k = 0; k < 20; ++k) outMatF[e][k] = (k < 16) ? I20[k] : (k == 16 ? 1.0f : 0.0f);
+		}
+	}
+	outAngleDeg = firstAngleDeg;
+	return atwParam > 0.0f && okBoth;
+}
+
+size_t v2_composite_on_render_thread(State& st) {
+	size_t lc = 0;
+	if (!st.queues.empty()) {
+		for (int e = 0; e < 2; ++e) {
+			const LayerPerEye& ly = st.queues.front()[e];
+			for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) st.lastLayerPose[e][r * 4 + c] = ly.mHmdPose.m[r][c];
+			for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) st.lastLayerProj[e][r * 4 + c] = ly.mProjection.m[r][c];
+		}
+		lc = render_eye_layers_to_targets(st);
+		if (lc > 0) {
+			st.hasSceneComposite = true;
+			g_lastCompQpcSec.store(pose_qpc_sec(), std::memory_order_relaxed);
+			st.sceneVersion.fetch_add(1, std::memory_order_relaxed);
+		}
+	} else {
+		st.queues.clear();
+	}
+	run_luminance_pass(st, true);
+	return lc;
+}
+
 
 
 
@@ -881,6 +1059,15 @@ bool init_d3d_only(uint32_t modeW, uint32_t modeH, const float* lutL, const floa
 		if (FAILED(hr) || !st.device || !st.ctx) {
 			log_msg(2, "lvr009c D3D11CreateDevice failed hr=0x%08x", (unsigned)hr);
 			return false;
+		}
+		{
+			ComPtr<ID3D11Multithread> mt;
+			if (SUCCEEDED(st.device->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(mt.GetAddressOf()))) && mt) {
+				BOOL prevMt = mt->SetMultithreadProtected(TRUE);
+				log_msg(1, "lvr009c ID3D11Multithread SetMultithreadProtected(TRUE) prev=%d", (int)prevMt);
+			} else {
+				log_msg(2, "lvr009c ID3D11Multithread QI failed");
+			}
 		}
 		if (!build_shaders(st) || !build_lut_srvs(st, lutL, lutR, lutSize) || !build_lum_targets(st)) {
 			log_msg(2, "lvr009c shader/LUT build failed");
@@ -1191,6 +1378,9 @@ bool ensure_liquidvr_locked(State& st) {
 	st.lvr.panelW = panelW;
 	st.lvr.panelH = panelH;
 	log_msg(1, "lvr009c worker mode fixed vsync-lock");
+
+	w->pipelineV2 = g_pipelineV2Enabled.load() ? 1 : 0;
+	log_msg(1, "lvr009c pipelineV2 active=%d", w->pipelineV2);
 	std::thread(present_worker_main, w).detach();
 	log_msg(1, "lvr009c created 4 presentable surfaces async-present-thread started htcVsync=%d", w->htcVsync);
 	st.lvr_ready.store(true);
@@ -1319,9 +1509,315 @@ void present_worker_htc_vsync_loop(PresentWorker* w) {
 	}
 }
 
+
+int64_t qpc_ticks_now() {
+	static LARGE_INTEGER freq = []() { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
+	(void)freq;
+	LARGE_INTEGER c{};
+	QueryPerformanceCounter(&c);
+	return static_cast<int64_t>(c.QuadPart);
+}
+
+class AlvrPanelBackend final : public vp2core::IPanelBackend {
+public:
+	AlvrPanelBackend(void* display, ALVRFence* presentFence, ALVRSurface* const* surfaces, HANDLE vsyncEvent, int64_t qpcFreq)
+		: display_(display), presentFence_(presentFence), surfaces_(surfaces), vsyncEvent_(vsyncEvent), qpcFreq_(qpcFreq) {}
+
+	void* vsync_wait_handle() const override { return vsyncEvent_; }
+
+	bool last_hardware_vsync_qpc(int64_t& outQpcTicks) override {
+		uint64_t raw[6] = {0, 0, 0, 0, 0, 0};
+		int r = vcall<int32_t>(display_, 16, raw);
+		if (r != ALVR_OK) return false;
+		if (rawLogCount_ < 5) {
+			++rawLogCount_;
+			log_msg(1, "lvr009c GetPresentStats sample n=%d raw={%llu,%llu,%llu,%llu,%llu,%llu} qpcNow=%lld",
+				rawLogCount_, (unsigned long long)raw[0], (unsigned long long)raw[1], (unsigned long long)raw[2],
+				(unsigned long long)raw[3], (unsigned long long)raw[4], (unsigned long long)raw[5], (long long)qpc_ticks_now());
+		}
+		if (!calibrated_) {
+			const int64_t nowQ = qpc_ticks_now();
+			const uint64_t tol = static_cast<uint64_t>(qpcFreq_ * 2);
+			const uint64_t nowU = static_cast<uint64_t>(nowQ);
+			const int preferred[3] = {2, 3, 5};
+			int best = -1;
+			uint64_t bestDist = tol;
+			for (int p = 0; p < 3; ++p) {
+				int idx = preferred[p];
+				uint64_t d = raw[idx] > nowU ? raw[idx] - nowU : nowU - raw[idx];
+				if (d < bestDist) { bestDist = d; best = idx; }
+			}
+			if (best < 0) {
+				for (int i = 0; i < 6; ++i) {
+					uint64_t d = raw[i] > nowU ? raw[i] - nowU : nowU - raw[i];
+					if (d < bestDist) { bestDist = d; best = i; }
+				}
+			}
+			calibrated_ = true;
+			chosenField_ = best;
+			log_msg(1, "lvr009c GetPresentStats hw QPC field=%d bestDistMs=%.3f (matches hardware QPC=%d)",
+				chosenField_, (double)bestDist / (double)qpcFreq_ * 1000.0, best >= 0 ? 1 : 0);
+		}
+		if (chosenField_ < 0 || raw[chosenField_] == 0) return false;
+		outQpcTicks = static_cast<int64_t>(raw[chosenField_]);
+		return true;
+	}
+
+	vp2core::PresentOutcome present_surface(uint32_t surfaceIndex) override {
+		vp2core::PresentOutcome out;
+		ALVRFence* pf = presentFence_ ? presentFence_ : nullptr;
+		const auto t0 = std::chrono::steady_clock::now();
+		const int pr = vcall<int32_t>(display_, 15, surfaces_[surfaceIndex], kPresentModeVsync, pf ? pf : presentFence_);
+		const auto t1 = std::chrono::steady_clock::now();
+		ALVR_RESULT pw = ALVR_OK;
+		if (pr == ALVR_OK && pf) pw = pf->Wait(2000);
+		const auto t2 = std::chrono::steady_clock::now();
+		out.presentRet = pr;
+		out.presentCallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		out.presentFenceWaitMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+		out.fenceOk = (pw == ALVR_OK);
+		return out;
+	}
+
+private:
+	void* display_;
+	ALVRFence* presentFence_;
+	ALVRSurface* const* surfaces_;
+	HANDLE vsyncEvent_;
+	int64_t qpcFreq_;
+	int rawLogCount_ = 0;
+	bool calibrated_ = false;
+	int chosenField_ = -1;
+};
+
+void present_worker_v2_loop(PresentWorker* w) {
+	State& st = g_state();
+	LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
+	const int64_t freq = static_cast<int64_t>(fq.QuadPart);
+	vp2core::TimingConfig tcfg;
+	tcfg.periodSec = (w->vsyncPeriodSec > 0.001) ? w->vsyncPeriodSec : (1.0 / 120.0);
+	tcfg.vsyncToPhotonsSec = g_vsyncToPhotonsCfgSec.load();
+	tcfg.photonsToVblankSec = g_photonsToVblankCfgSec.load();
+	tcfg.qpcFreq = freq;
+
+	vp2core::TimingRouter router(tcfg);
+	AlvrPanelBackend backend(w->display, w->presentFence, w->surfaces, w->vsyncEvent, freq);
+	log_msg(1, "lvr009c v2 layered worker started periodMs=%.4f vsyncToPhotonsMs=%.3f", tcfg.periodSec * 1000.0, tcfg.vsyncToPhotonsSec * 1000.0);
+
+	int64_t lastHwQpc = 0;
+	uint64_t lastPresentedSceneVer = ~0ULL;
+	double lastStatQpc = pose_qpc_sec();
+	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0;
+	double sumPredMs = 0.0, sumDrawCpuMs = 0.0, sumPresentMs = 0.0, sumFenceMs = 0.0;
+	double sumAtwAng = 0.0, maxAtwAng = 0.0, maxAtwUvPx = 0.0, sumCompAgeMs = 0.0, maxCompAgeMs = 0.0;
+	double minTickDtMs = 1e9, maxTickDtMs = 0.0;
+	double prevWakeQpc = 0.0;
+
+	for (;;) {
+		DWORD wrEv = WaitForSingleObject(w->vsyncEvent, 50);
+		const int64_t wakeQpc = qpc_ticks_now();
+		if (prevWakeQpc > 0) {
+			const double dtMs = (double)(wakeQpc - prevWakeQpc) * 1000.0 / (double)freq;
+			if (dtMs < minTickDtMs) minTickDtMs = dtMs;
+			if (dtMs > maxTickDtMs) maxTickDtMs = dtMs;
+		}
+		prevWakeQpc = (double)wakeQpc;
+
+		int64_t anchorQpc = wakeQpc;
+		int64_t hwQpc = 0;
+		bool haveHw = (wrEv == WAIT_OBJECT_0) && backend.last_hardware_vsync_qpc(hwQpc);
+		if (haveHw) {
+			const int64_t minHw = lastHwQpc > 0 ? lastHwQpc + router.period_ticks() / 2 : 0;
+			if (hwQpc > lastHwQpc && (lastHwQpc == 0 || hwQpc >= minHw)) {
+				lastHwQpc = hwQpc;
+				anchorQpc = hwQpc;
+			}
+		}
+		const vp2core::VsyncTick tick = router.on_vsync_tick(anchorQpc);
+
+		const int64_t nowForHost = qpc_ticks_now();
+		const double hostOff = (wrEv == WAIT_OBJECT_0)
+			? router.host_vsync_offset_seconds(tick, nowForHost) : 0.0;
+		if (g_vsyncFn) g_vsyncFn(hostOff);
+		g_lastVsFenceQpc.store(static_cast<double>(tick.vsyncQpc) / static_cast<double>(freq), std::memory_order_relaxed);
+
+		if (wrEv == WAIT_OBJECT_0) {			const double phSec = std::max(0.0, std::min(0.004, g_v2DrawPhaseSec.load(std::memory_order_relaxed)));
+			const int64_t phaseTicks = static_cast<int64_t>(std::llround(phSec * static_cast<double>(freq)));
+			const int64_t drawAtQpc = tick.vsyncQpc + phaseTicks;
+			while (qpc_ticks_now() < drawAtQpc) {
+				YieldProcessor();
+			}
+		}
+
+		const int64_t qBeforePose = qpc_ticks_now();
+		double predSecD = vp2core::TimingRouter::pose_pred_seconds(router.latch_photon_qpc(tick), qBeforePose, freq);
+		if (predSecD < 0.0) predSecD = 0.0;
+		if (predSecD > 0.05) predSecD = 0.05;
+		float curMat[12] = {}, meta[6] = {};
+		const int pv = g_poseFn ? g_poseFn(static_cast<float>(predSecD), curMat, meta) : 0;
+
+		const uint32_t drawSlot = static_cast<uint32_t>((tick.seq - 1) & 3ULL);
+		double drawCpuMs = 0.0;
+		bool didAtw = false, drawAtw = false;
+		float localMatF[2][20] = {};
+		uint64_t curSceneVer = st.sceneVersion.load(std::memory_order_relaxed);
+		{
+			const auto c0 = std::chrono::steady_clock::now();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			float angleDeg = 0.0f;
+			const bool wantAtw = st.hasSceneComposite && g_atwParam > 0.0f && g_poseFn != nullptr;
+			const bool doAtw = wantAtw && compute_atw_matrices_for_target(st.lastLayerPose, st.lastLayerProj, curMat, pv != 0, g_atwParam, localMatF, angleDeg);
+			drawAtw = doAtw;
+			didAtw = doAtw;
+			const double compAgeMs = (static_cast<double>(qBeforePose) / static_cast<double>(freq) - g_lastCompQpcSec.load(std::memory_order_relaxed)) * 1000.0;
+			if (g_lastCompQpcSec.load(std::memory_order_relaxed) > 0.0) {
+				sumCompAgeMs += compAgeMs;
+				if (compAgeMs > maxCompAgeMs) maxCompAgeMs = compAgeMs;
+			}
+			if (doAtw) {
+				++statAtwOn;
+				sumAtwAng += angleDeg;
+				if (angleDeg > maxAtwAng) maxAtwAng = angleDeg;
+				static const float ndcPts[5][2] = {{0.0f, 0.0f}, {-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f}};
+				for (int e = 0; e < 2; ++e) {
+					const float* C = localMatF[e];
+					const float zNdc = C[16];
+					for (int pi = 0; pi < 5; ++pi) {
+						const float vx = ndcPts[pi][0], vy = ndcPts[pi][1];
+						const float qx = C[0] * vx + C[1] * vy + C[2] * zNdc + C[3];
+						const float qy = C[4] * vx + C[5] * vy + C[6] * zNdc + C[7];
+						const float qw = C[12] * vx + C[13] * vy + C[14] * zNdc + C[15];
+						if (std::fabs(qw) > 1e-6f) {
+							const float duPx = std::fabs((qx / qw) - vx) * 0.5f * static_cast<float>(st.eyeW);
+							const float dvPx = std::fabs(vy - (qy / qw)) * 0.5f * static_cast<float>(st.eyeH);
+							const float m = (duPx > dvPx) ? duPx : dvPx;
+							if (m > maxAtwUvPx) maxAtwUvPx = m;
+						}
+					}
+				}
+			}
+			drawAtw = doAtw;
+			didAtw = drawAtw;
+			if (!doAtw) {
+				for (int e = 0; e < 2; ++e) {
+					float I20[20]; mat4_identity(I20); I20[16] = 1.0f;
+					std::memcpy(localMatF[e], I20, sizeof(I20));
+				}
+			}
+
+			ID3D11DeviceContext* ctx = st.ctx.Get();
+			ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+			ctx->IASetInputLayout(nullptr);
+			ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx->RSSetState(st.rs.Get());
+			ctx->VSSetShader(st.vs.Get(), nullptr, 0);
+			ID3D11SamplerState* samps[1] = {st.sampler.Get()};
+			ctx->PSSetSamplers(0, 1, samps);
+
+			if (drawAtw) {
+				ctx->PSSetShader(st.psAtw.Get(), nullptr, 0);
+				ID3D11Buffer* acb[1] = {st.atwCb.Get()};
+				ctx->PSSetConstantBuffers(1, 1, acb);
+				for (int e = 0; e < 2; ++e) {
+					upload_atw_cb(ctx, st.atwCb.Get(), localMatF[e]);
+					ID3D11RenderTargetView* artv[1] = {st.atwRtv[e].Get()};
+					ctx->OMSetRenderTargets(1, artv, nullptr);
+					D3D11_VIEWPORT avp{0.0f, 0.0f, static_cast<float>(st.eyeW), static_cast<float>(st.eyeH), 0.0f, 1.0f};
+					ctx->RSSetViewports(1, &avp);
+					ID3D11ShaderResourceView* esrv[1] = {st.eyeSrv[e].Get()};
+					ctx->PSSetShaderResources(0, 1, esrv);
+					ctx->Draw(3, 0);
+				}
+			}
+
+			const uint32_t halfW = st.lvr.panelW / 2;
+			const uint32_t fullH = st.lvr.panelH;
+			ID3D11RenderTargetView* prtv[1] = {st.lvr.rtvs[drawSlot].Get()};
+			ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+			ctx->OMSetRenderTargets(1, prtv, nullptr);
+			const bool useLens = st.lensEnabled && st.lutSrv[0] && st.lutSrv[1] && st.lutCaSrv[0] && st.lutCaSrv[1];
+			ctx->PSSetShader(useLens ? st.psLens.Get() : st.psLayer.Get(), nullptr, 0);
+			for (int e = 0; e < 2; ++e) {
+				D3D11_VIEWPORT vp{static_cast<float>(e * halfW), 0.0f, static_cast<float>(halfW), static_cast<float>(fullH), 0.0f, 1.0f};
+				ctx->RSSetViewports(1, &vp);
+				ID3D11ShaderResourceView* srcEye = drawAtw ? st.atwSrv[e].Get() : st.eyeSrv[e].Get();
+				if (useLens) {
+					ID3D11ShaderResourceView* srvs[3] = {srcEye, st.lutSrv[e].Get(), st.lutCaSrv[e].Get()};
+					ctx->PSSetShaderResources(0, 3, srvs);
+				} else {
+					ID3D11ShaderResourceView* srvs[1] = {srcEye};
+					ctx->PSSetShaderResources(0, 1, srvs);
+				}
+				ctx->Draw(3, 0);
+			}
+			ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+			ctx->PSSetShaderResources(0, 3, nulls);
+			ctx->OMSetRenderTargets(0, nullptr, nullptr);
+			ctx->Flush();
+			drawCpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+			curSceneVer = st.sceneVersion.load(std::memory_order_relaxed);
+		}
+
+		const vp2core::PresentOutcome po = backend.present_surface(drawSlot);
+		const int64_t afterPresentQpc = qpc_ticks_now();
+		const bool landedOnTarget = (po.presentRet == ALVR_OK) && ((afterPresentQpc - tick.vsyncQpc) < 2 * router.period_ticks());
+		const bool hasScene = st.hasSceneComposite;
+		const bool sceneNew = hasScene && (curSceneVer != lastPresentedSceneVer);
+
+		{
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			w->ledger.record_present(landedOnTarget);
+			if (!sceneNew) {
+				if (!didAtw) w->ledger.record_repeat_scanout();
+				w->winRePresents++;
+			}
+			w->winDone++;
+			w->winLoopTotal++;
+			w->winAlvrPresents++;
+			w->winRenderMs += drawCpuMs + po.presentCallMs;
+			w->winVsyncMs += po.presentFenceWaitMs;
+			if (po.presentRet != ALVR_OK) w->winPresentErr++;
+			if (!po.fenceOk) w->winVsyncErr++;
+		}
+		if (sceneNew) lastPresentedSceneVer = curSceneVer;
+
+		++statTicks;
+		if (sceneNew) ++statNewScene;
+		if (wrEv != WAIT_OBJECT_0) ++statTimeouts;
+		if (haveHw) ++statHwVs;
+		sumPredMs += predSecD * 1000.0;
+		sumDrawCpuMs += drawCpuMs;
+		sumPresentMs += po.presentCallMs;
+		sumFenceMs += po.presentFenceWaitMs;
+
+		if (statTicks >= 250) {
+			const double nowS = pose_qpc_sec();
+			const double el = nowS - lastStatQpc;
+			const double hz = el > 0.0 ? static_cast<double>(statTicks) / el : 0.0;
+			const double atwOnPct = 100.0 * statAtwOn / statTicks;
+			const double atwAngAvg = statAtwOn ? sumAtwAng / statAtwOn : 0.0;
+			const double compAgeAvg = sumCompAgeMs > 0.0 ? sumCompAgeMs / statTicks : 0.0;
+			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f fenceWaitMs=%.3f newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f",
+				statTicks, hz, minTickDtMs, maxTickDtMs, sumPredMs / statTicks, sumDrawCpuMs / statTicks,
+				sumPresentMs / statTicks, sumFenceMs / statTicks, 100.0 * statNewScene / statTicks,
+				100.0 * statHwVs / statTicks, statTimeouts, (unsigned)w->winPresentErr,
+				atwOnPct, atwAngAvg, maxAtwAng, maxAtwUvPx, compAgeAvg, maxCompAgeMs);
+			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0;
+			sumPredMs = sumDrawCpuMs = sumPresentMs = sumFenceMs = 0.0;
+			sumAtwAng = 0.0; maxAtwAng = 0.0; maxAtwUvPx = 0.0; sumCompAgeMs = 0.0; maxCompAgeMs = 0.0;
+			minTickDtMs = 1e9; maxTickDtMs = 0.0;
+			lastStatQpc = nowS;
+		}
+	}
+}
+
 void present_worker_main(PresentWorker* w) {
 	BOOL prioOk = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 	log_msg(1, "lvr009c present worker priority TIME_CRITICAL ok=%d", prioOk ? 1 : 0);
+	if (w->pipelineV2 && w->vsyncEventOk) {
+		present_worker_v2_loop(w);
+		return;
+	}
 	if (w->htcVsync && w->vsyncEventOk) {
 		present_worker_htc_vsync_loop(w);
 		return;
@@ -1636,7 +2132,8 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			}
 		}
 		if (it != st.syncCache.end() && it->second.mutex) {
-			HRESULT hr = it->second.mutex->AcquireSync(0, 10);
+			const bool v2Pipe = (st.lvr.worker && st.lvr.worker->pipelineV2);
+			HRESULT hr = it->second.mutex->AcquireSync(0, v2Pipe ? 0 : 10);
 			st.lastSyncHr = static_cast<uint32_t>(hr);
 			if (hr == S_OK) {
 				syncLocked = true;
@@ -1651,7 +2148,9 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 	size_t layerCount = 0;
 	bool doAtwDraw = false;
-	if (st.lvr_ready.load() && st.ctx) {
+	if (st.lvr.worker && st.lvr.worker->pipelineV2) {
+		layerCount = v2_composite_on_render_thread(st);
+	} else if (st.lvr_ready.load() && st.ctx) {
 		if (g_atwParam != 0.0f && g_poseFn != nullptr && !st.queues.empty()) {
 			const double nowQpc = pose_qpc_sec();
 			const double vsP = (st.lvr.worker && st.lvr.worker->vsyncPeriodSec > 0.001) ? st.lvr.worker->vsyncPeriodSec : (1.0 / 120.0);
@@ -1801,49 +2300,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		ctx->PSSetShaderResources(0, 3, nullSrvs);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr);
 
-		if (g_lumFn && st.lumTex && st.lumRtv && st.psLum && (st.presentCalls % 4 == 0)) {
-			const int slot = st.lumWriteIdx;
-			if (st.lumPending[slot]) {
-				D3D11_MAPPED_SUBRESOURCE ms{};
-				HRESULT mhr = ctx->Map(st.lumStaging[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
-				if (mhr == S_OK) {
-					const uint32_t stride = static_cast<uint32_t>(ms.RowPitch / sizeof(float));
-					double sumLum = 0.0, sumBright = 0.0;
-					const float* base = static_cast<const float*>(ms.pData);
-					for (uint32_t y = 0; y < 64; ++y) {
-						const float* row = base + y * stride;
-						for (uint32_t x = 0; x < 64; ++x) {
-							sumLum += row[x * 4 + 0];
-							sumBright += row[x * 4 + 1];
-						}
-					}
-					ctx->Unmap(st.lumStaging[slot].Get(), 0);
-					st.lumPending[slot] = false;
-					const double invN = 1.0 / (64.0 * 64.0);
-					float meanLum = static_cast<float>(sumLum * invN);
-					float brightFrac = static_cast<float>(sumBright * invN);
-					if (meanLum < 0.0f) meanLum = 0.0f;
-					if (brightFrac < 0.0f) brightFrac = 0.0f;
-					if (g_lumFn) g_lumFn(meanLum, brightFrac);
-				}
-			}
-			if (!st.lumPending[slot]) {
-				ID3D11RenderTargetView* lumRtvs[1] = {st.lumRtv.Get()};
-				D3D11_VIEWPORT lvp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
-				ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
-				ctx->OMSetRenderTargets(1, lumRtvs, nullptr);
-				ctx->RSSetViewports(1, &lvp);
-				ctx->PSSetShader(st.psLum.Get(), nullptr, 0);
-				ID3D11ShaderResourceView* lsrvs[3] = {st.eyeSrv[0].Get(), nullptr, nullptr};
-				ctx->PSSetShaderResources(0, 3, lsrvs);
-				ctx->Draw(3, 0);
-				ctx->PSSetShaderResources(0, 3, nullSrvs);
-				ctx->OMSetRenderTargets(0, nullptr, nullptr);
-				ctx->CopyResource(st.lumStaging[slot].Get(), st.lumTex.Get());
-				st.lumPending[slot] = true;
-				st.lumWriteIdx ^= 1;
-			}
-		}
+		run_luminance_pass(st, false);
 		ctx->Flush();
 
 		const ALVR_RESULT sfr = (st.lvr.deviceEx && st.lvr.fences[idx]) ? st.lvr.deviceEx->SubmitFence(0, st.lvr.fences[idx]) : ALVR_FAIL;
@@ -1882,6 +2339,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		// Find mutex again via cache iterator (we still hold st.mutex).
 		auto it = st.syncCache.find(syncTexture);
 		if (it != st.syncCache.end() && it->second.mutex) {
+			st.ctx->Flush();
 			HRESULT rhr = it->second.mutex->ReleaseSync(0);
 			if (rhr != S_OK) st.winReleaseErr++;
 		}
@@ -1986,6 +2444,16 @@ void SelfDirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTimi
 	if (!pFrameTiming) return;
 	if (pFrameTiming->m_nSize >= 20) {
 		uint32_t mis = 0, drop = 0;
+		if (w && w->pipelineV2) {
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			const vp2core::FrameTimingSample s = w->ledger.consume();
+			pFrameTiming->m_nNumFramePresents = s.framePresents;
+			pFrameTiming->m_nNumMisPresented = s.misPresented;
+			pFrameTiming->m_nNumDroppedFrames = s.droppedAdditionalScans;
+			w->winFtMis += s.misPresented;
+			w->winFtDrop += s.droppedAdditionalScans;
+			return;
+		}
 		if (w) {
 			std::lock_guard<std::mutex> wlk(w->mtx);
 			mis = w->lastMis;
@@ -2026,6 +2494,20 @@ __declspec(dllexport) void __cdecl lvr009_set_htc_vsync(int enabled) {
 	g_htcVsyncEnabled.store(enabled);
 }
 
+__declspec(dllexport) void __cdecl lvr009_set_pipeline_v2(int enabled) {
+	g_pipelineV2Enabled.store(enabled);
+}
+
+__declspec(dllexport) void __cdecl lvr009_set_v2_draw_phase_ms(float phaseMs) {
+	const float s = std::max(0.0f, std::min(4.0f, phaseMs));
+	g_v2DrawPhaseSec.store(static_cast<double>(s) * 0.001);
+}
+
+__declspec(dllexport) void __cdecl lvr009_set_photon_timing(float vsyncToPhotonsSec, float photonsToVblankSec) {
+	g_vsyncToPhotonsCfgSec.store(vsyncToPhotonsSec);
+	g_photonsToVblankCfgSec.store(photonsToVblankSec);
+}
+
 __declspec(dllexport) void __cdecl lvr009_set_luminance_callback(LumFn cb) {
 	g_lumFn = cb;
 	if (g_logFn) log_msg(1, "lvr009c luminance callback registered");
@@ -2047,7 +2529,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag htc-vsync-1");
+	log_msg(1, "lvr009c build-tag layered-v2-clean");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 

@@ -31,6 +31,10 @@ const REAL_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009RealVsync");
 const ATW_PARAM: Setting<f32> = setting!("vivepro2", "liquidvr009Atw");
 const HP_DEVICE: Setting<bool> = setting!("vivepro2", "liquidvr009HpDevice");
 const HTC_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009HtcVsync");
+const PIPELINE_V2: Setting<bool> = setting!("vivepro2", "liquidvr009PipelineV2");
+const V2_VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
+const V2_PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
+const V2_DRAW_PHASE_MS: Setting<f32> = setting!("vivepro2", "liquidvr009V2PhaseMs");
 type VsyncCallback = extern "C" fn(f64);
 type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
 
@@ -55,6 +59,9 @@ type Lvr009SetPoseCbFn = unsafe extern "C" fn(PoseCallback);
 type Lvr009SetAtwParamFn = unsafe extern "C" fn(f32);
 type Lvr009SetHpDeviceFn = unsafe extern "C" fn(i32);
 type Lvr009SetHtcVsyncFn = unsafe extern "C" fn(i32);
+type Lvr009SetPipelineV2Fn = unsafe extern "C" fn(i32);
+type Lvr009SetPhotonTimingFn = unsafe extern "C" fn(f32, f32);
+type Lvr009SetV2DrawPhaseMsFn = unsafe extern "C" fn(f32);
 
 static POSE_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
 
@@ -258,6 +265,29 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			info!("lvr009 liquidvr009HtcVsync={htc_vsync} passed to lvr009 before create");
 		} else if htc_vsync {
 			warn!("lvr009 missing optional export lvr009_set_htc_vsync; HTC vsync toggle ignored");
+		}
+		let pipeline_v2 = PIPELINE_V2.get();
+		if let Ok(set_v2) = lib.get::<Lvr009SetPipelineV2Fn>(b"lvr009_set_pipeline_v2") {
+			set_v2(pipeline_v2 as i32);
+			info!("lvr009 liquidvr009PipelineV2={pipeline_v2} passed to lvr009 before create");
+		} else if pipeline_v2 {
+			warn!(
+				"lvr009 missing optional export lvr009_set_pipeline_v2; pipelineV2 toggle ignored"
+			);
+		}
+		let raw_v2p = V2_VSYNC_TO_PHOTONS.get();
+		let v2p = if raw_v2p >= 0.0 { raw_v2p } else { 0.0004 };
+		let raw_p2v = V2_PHOTONS_TO_VBLANK.get();
+		let p2v = if raw_p2v >= 0.0 { raw_p2v } else { 0.007924 };
+		if let Ok(set_pt) = lib.get::<Lvr009SetPhotonTimingFn>(b"lvr009_set_photon_timing") {
+			set_pt(v2p, p2v);
+			info!("lvr009 photon timing passed vsyncToPhotons={v2p:.6} photonsToVblank={p2v:.6}");
+		}
+		let raw_phase = V2_DRAW_PHASE_MS.get();
+		let phase_ms = if raw_phase > 0.0 { raw_phase } else { 1.0 };
+		if let Ok(set_ph) = lib.get::<Lvr009SetV2DrawPhaseMsFn>(b"lvr009_set_v2_draw_phase_ms") {
+			set_ph(phase_ms);
+			info!("lvr009 liquidvr009V2PhaseMs={phase_ms} passed to lvr009");
 		}
 		if AUTO_BRIGHTNESS.get() {
 			if let Ok(set_lum_cb) = lib.get::<Lvr009SetLumCbFn>(b"lvr009_set_luminance_callback") {
