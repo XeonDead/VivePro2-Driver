@@ -5,9 +5,9 @@ use cppvtbl::VtableRef;
 use once_cell::sync::Lazy;
 use openvr::{
 	k_unBoolPropertyTag, k_unFloatPropertyTag, k_unHiddenAreaPropertyTag, k_unInt32PropertyTag,
-	EPropertyWriteType, ETrackedDeviceProperty, ETrackedPropertyError, IVRDriverInputVtable,
-	IVRDriverInput_Version, IVRProperties, IVRPropertiesVtable, IVRProperties_Version,
-	PropertyWrite_t,
+	k_unStringPropertyTag, EPropertyWriteType, ETrackedDeviceProperty, ETrackedPropertyError,
+	IVRDriverInputVtable, IVRDriverInput_Version, IVRProperties, IVRPropertiesVtable,
+	IVRProperties_Version, PropertyWrite_t,
 };
 use tracing::{error, warn};
 
@@ -101,14 +101,21 @@ pub enum PropertyValue {
 	Bool(bool),
 	HiddenAreaMesh(Vec<[f32; 2]>),
 	Int32(i32),
+	String(Vec<u8>),
 }
 impl PropertyValue {
+	pub fn string(s: &str) -> Self {
+		let mut bytes = s.as_bytes().to_vec();
+		bytes.push(0);
+		Self::String(bytes)
+	}
 	fn tag(&self) -> u32 {
 		match self {
 			Self::Float(_) | Self::FloatArray(_) => k_unFloatPropertyTag,
 			Self::Bool(_) => k_unBoolPropertyTag,
 			Self::HiddenAreaMesh(_) => k_unHiddenAreaPropertyTag,
 			Self::Int32(_) => k_unInt32PropertyTag,
+			Self::String(_) => k_unStringPropertyTag,
 		}
 	}
 	fn size(&self) -> u32 {
@@ -118,6 +125,7 @@ impl PropertyValue {
 			PropertyValue::Bool(_) => 1,
 			PropertyValue::HiddenAreaMesh(v) => 8 * v.len() as u32,
 			PropertyValue::Int32(_) => 4,
+			PropertyValue::String(v) => v.len() as u32,
 		}
 	}
 	fn buf(&mut self) -> *mut c_void {
@@ -127,6 +135,7 @@ impl PropertyValue {
 			PropertyValue::Bool(v) => (v as *mut bool).cast(),
 			PropertyValue::HiddenAreaMesh(v) => v.as_mut_ptr().cast(),
 			PropertyValue::Int32(v) => (v as *mut i32).cast(),
+			PropertyValue::String(v) => v.as_mut_ptr().cast(),
 		}
 	}
 }
@@ -184,5 +193,16 @@ mod tests {
 		assert_eq!(value.tag(), k_unHiddenAreaPropertyTag);
 		assert_eq!(value.size(), 16);
 		assert_eq!(value.buf(), expected_ptr.cast_mut().cast());
+	}
+
+	#[test]
+	fn string_property_is_nul_terminated_with_string_tag() {
+		let mut value = PropertyValue::string("AAA,0,1,0;BBB,0,1,0");
+		assert_eq!(value.tag(), k_unStringPropertyTag);
+		assert_eq!(value.size(), 20);
+		let bytes =
+			unsafe { std::slice::from_raw_parts(value.buf() as *const u8, value.size() as usize) };
+		assert_eq!(bytes.last(), Some(&0));
+		assert_eq!(&bytes[..bytes.len() - 1], b"AAA,0,1,0;BBB,0,1,0");
 	}
 }

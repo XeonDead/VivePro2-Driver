@@ -861,6 +861,7 @@ fn run_status_updater(
 	mut input: HmdInput,
 	mode: Mode,
 	device_index: u32,
+	last_dongle_prop: String,
 	stop: &AtomicBool,
 ) -> Result<()> {
 	let mut vive = ViveDevice::open_first()?;
@@ -887,7 +888,16 @@ fn run_status_updater(
 	let mut last_auto_log = Instant::now();
 	let mut last_nc = NOISE_CANCEL.get();
 	let mut last_sound_boost = SOUND_BOOST.get();
+	let mut last_dongle_prop_tick = Instant::now();
+	let mut last_dongle_prop = last_dongle_prop;
 	while !stop.load(Ordering::Relaxed) {
+		if last_dongle_prop_tick.elapsed() >= Duration::from_secs(2) {
+			last_dongle_prop_tick = Instant::now();
+			crate::driver::receivers::refresh_wireless_dongle_prop(
+				container,
+				&mut last_dongle_prop,
+			);
+		}
 		let manual_brightness = brightness_from_gain(ANALOG_GAIN.get());
 		let dt_s = last_brightness_tick
 			.elapsed()
@@ -1171,6 +1181,8 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 		let container = PROPERTIES.TrackedDeviceToPropertyContainer(unObjectId);
 		log_hmd_timing_properties(container, "before set_hmd_properties");
 		set_hmd_properties(container, self.mode);
+		let mut last_dongle_prop = String::new();
+		crate::driver::receivers::refresh_wireless_dongle_prop(container, &mut last_dongle_prop);
 		log_hmd_timing_properties(container, "after set_hmd_properties");
 		if !self.visibility_properties.is_empty() {
 			set_properties(container, self.visibility_properties.clone());
@@ -1187,7 +1199,14 @@ impl ITrackedDeviceServerDriver for HmdDriver {
 			.name("vive-status".to_owned())
 			.spawn(move || {
 				if let Err(err) = HmdInput::new(container).and_then(|input| {
-					run_status_updater(container, input, mode, device_index, &stop)
+					run_status_updater(
+						container,
+						input,
+						mode,
+						device_index,
+						last_dongle_prop,
+						&stop,
+					)
 				}) {
 					error!("status updater failed: {err}");
 				}
