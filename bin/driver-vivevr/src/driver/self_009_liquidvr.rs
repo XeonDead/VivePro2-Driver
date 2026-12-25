@@ -284,7 +284,7 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			info!("lvr009 photon timing passed vsyncToPhotons={v2p:.6} photonsToVblank={p2v:.6}");
 		}
 		let raw_phase = V2_DRAW_PHASE_MS.get();
-		let phase_ms = if raw_phase > 0.0 { raw_phase } else { 1.0 };
+		let phase_ms = if raw_phase > 0.0 { raw_phase } else { 3.5 };
 		if let Ok(set_ph) = lib.get::<Lvr009SetV2DrawPhaseMsFn>(b"lvr009_set_v2_draw_phase_ms") {
 			set_ph(phase_ms);
 			info!("lvr009 liquidvr009V2PhaseMs={phase_ms} passed to lvr009");

@@ -21,6 +21,7 @@ struct MockBackend : IPanelBackend {
 	void* vsync_wait_handle() const override { return reinterpret_cast<void*>(0x1234); }
 	bool last_hardware_vsync_qpc(int64_t& out) override { out = 999; return true; }
 	PresentOutcome present_surface(uint32_t) override { PresentOutcome p; p.presentRet = 0; return p; }
+	PresentOutcome wait_last_present() override { PresentOutcome p; p.fenceOk = true; return p; }
 };
 }
 

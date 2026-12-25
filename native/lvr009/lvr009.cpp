@@ -59,7 +59,7 @@ std::atomic<double> g_vsyncToPhotonsCfgSec{0.0004};
 std::atomic<double> g_photonsToVblankCfgSec{0.007924};
 std::atomic<double> g_lastVsFenceQpc{0.0};
 std::atomic<double> g_lastCompQpcSec{0.0};
-std::atomic<double> g_v2DrawPhaseSec{0.001};
+std::atomic<double> g_v2DrawPhaseSec{0.0035};
 
 void log_msg(int level, const char* fmt, ...) {
 	char buf[2048];
@@ -182,6 +182,26 @@ float4 PSAtw(VSOut i) : SV_TARGET {
 	float2 uvSrc = float2((qx / qw) * 0.5 + 0.5, 0.5 - (qy / qw) * 0.5);
 	uvSrc = clamp(uvSrc, 0.0, 1.0);
 	return gSrc.Sample(gSamp, uvSrc);
+}
+
+float2 AtwUv(float2 eyeUv) {
+	if (gM4.y < 0.5) return eyeUv;
+	float4 v = float4(eyeUv.x * 2.0 - 1.0, 1.0 - eyeUv.y * 2.0, gM4.x, 1.0);
+	float qx = dot(gM0, v);
+	float qy = dot(gM1, v);
+	float qw = dot(gM3, v);
+	if (abs(qw) < 1e-6) return eyeUv;
+	float2 uvSrc = float2((qx / qw) * 0.5 + 0.5, 0.5 - (qy / qw) * 0.5);
+	return clamp(uvSrc, 0.0, 1.0);
+}
+
+float4 PSLensAtw(VSOut i) : SV_TARGET {
+	float2 gUv = AtwUv(gLut.Sample(gSamp, i.uv).xy);
+	float4 rbUv = gLutCa.Sample(gSamp, i.uv);
+	float r = gSrc.Sample(gSamp, AtwUv(rbUv.xy)).r;
+	float g = gSrc.Sample(gSamp, gUv).g;
+	float b = gSrc.Sample(gSamp, AtwUv(rbUv.zw)).b;
+	return float4(r, g, b, 1.0);
 }
 
 float3 SrgbToLinear(float3 c) {
@@ -311,6 +331,7 @@ struct State {
 	ComPtr<ID3D11PixelShader> psLens;
 	ComPtr<ID3D11PixelShader> psLum;
 	ComPtr<ID3D11PixelShader> psAtw;
+	ComPtr<ID3D11PixelShader> psLensAtw;
 	ComPtr<ID3D11Buffer> atwCb;
 	ComPtr<ID3D11Texture2D> lumTex;
 	ComPtr<ID3D11RenderTargetView> lumRtv;
@@ -589,6 +610,11 @@ bool build_shaders(State& st) {
 	if (SUCCEEDED(hr)) {
 		ComPtr<ID3DBlob> psAtwBlob = compile_blob("PSAtw", "ps_4_0", err);
 		if (psAtwBlob) hr = st.device->CreatePixelShader(psAtwBlob->GetBufferPointer(), psAtwBlob->GetBufferSize(), nullptr, &st.psAtw);
+		else hr = E_FAIL;
+	}
+	if (SUCCEEDED(hr)) {
+		ComPtr<ID3DBlob> psLensAtwBlob = compile_blob("PSLensAtw", "ps_4_0", err);
+		if (psLensAtwBlob) hr = st.device->CreatePixelShader(psLensAtwBlob->GetBufferPointer(), psLensAtwBlob->GetBufferSize(), nullptr, &st.psLensAtw);
 		else hr = E_FAIL;
 	}
 	if (FAILED(hr)) { log_msg(2, "lvr009c CreateShader failed hr=0x%08x", (unsigned)hr); return false; }
@@ -1569,12 +1595,21 @@ public:
 		const auto t0 = std::chrono::steady_clock::now();
 		const int pr = vcall<int32_t>(display_, 15, surfaces_[surfaceIndex], kPresentModeVsync, pf ? pf : presentFence_);
 		const auto t1 = std::chrono::steady_clock::now();
-		ALVR_RESULT pw = ALVR_OK;
-		if (pr == ALVR_OK && pf) pw = pf->Wait(2000);
-		const auto t2 = std::chrono::steady_clock::now();
 		out.presentRet = pr;
 		out.presentCallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-		out.presentFenceWaitMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+		out.fenceOk = true;
+		if (pr == ALVR_OK && pf) hasPending_ = true;
+		return out;
+	}
+
+	vp2core::PresentOutcome wait_last_present() override {
+		vp2core::PresentOutcome out;
+		if (!hasPending_ || !presentFence_) return out;
+		const auto t0 = std::chrono::steady_clock::now();
+		ALVR_RESULT pw = presentFence_->Wait(2000);
+		const auto t1 = std::chrono::steady_clock::now();
+		hasPending_ = false;
+		out.presentFenceWaitMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		out.fenceOk = (pw == ALVR_OK);
 		return out;
 	}
@@ -1587,6 +1622,7 @@ private:
 	int64_t qpcFreq_;
 	int rawLogCount_ = 0;
 	bool calibrated_ = false;
+	bool hasPending_ = false;
 	int chosenField_ = -1;
 };
 
@@ -1615,6 +1651,12 @@ void present_worker_v2_loop(PresentWorker* w) {
 
 	for (;;) {
 		DWORD wrEv = WaitForSingleObject(w->vsyncEvent, 50);
+		const vp2core::PresentOutcome fw = backend.wait_last_present();
+		{
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			w->winVsyncMs += fw.presentFenceWaitMs;
+			if (!fw.fenceOk) w->winVsyncErr++;
+		}
 		const int64_t wakeQpc = qpc_ticks_now();
 		if (prevWakeQpc > 0) {
 			const double dtMs = (double)(wakeQpc - prevWakeQpc) * 1000.0 / (double)freq;
@@ -1696,7 +1738,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 					}
 				}
 			}
-			drawAtw = doAtw;
+			drawAtw = doAtw && st.psLensAtw != nullptr;
 			didAtw = drawAtw;
 			if (!doAtw) {
 				for (int e = 0; e < 2; ++e) {
@@ -1704,6 +1746,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 					std::memcpy(localMatF[e], I20, sizeof(I20));
 				}
 			}
+			for (int e = 0; e < 2; ++e) localMatF[e][17] = drawAtw ? 1.0f : 0.0f;
 
 			ID3D11DeviceContext* ctx = st.ctx.Get();
 			ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
@@ -1714,34 +1757,21 @@ void present_worker_v2_loop(PresentWorker* w) {
 			ID3D11SamplerState* samps[1] = {st.sampler.Get()};
 			ctx->PSSetSamplers(0, 1, samps);
 
-			if (drawAtw) {
-				ctx->PSSetShader(st.psAtw.Get(), nullptr, 0);
-				ID3D11Buffer* acb[1] = {st.atwCb.Get()};
-				ctx->PSSetConstantBuffers(1, 1, acb);
-				for (int e = 0; e < 2; ++e) {
-					upload_atw_cb(ctx, st.atwCb.Get(), localMatF[e]);
-					ID3D11RenderTargetView* artv[1] = {st.atwRtv[e].Get()};
-					ctx->OMSetRenderTargets(1, artv, nullptr);
-					D3D11_VIEWPORT avp{0.0f, 0.0f, static_cast<float>(st.eyeW), static_cast<float>(st.eyeH), 0.0f, 1.0f};
-					ctx->RSSetViewports(1, &avp);
-					ID3D11ShaderResourceView* esrv[1] = {st.eyeSrv[e].Get()};
-					ctx->PSSetShaderResources(0, 1, esrv);
-					ctx->Draw(3, 0);
-				}
-			}
-
 			const uint32_t halfW = st.lvr.panelW / 2;
 			const uint32_t fullH = st.lvr.panelH;
 			ID3D11RenderTargetView* prtv[1] = {st.lvr.rtvs[drawSlot].Get()};
 			ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
 			ctx->OMSetRenderTargets(1, prtv, nullptr);
-			const bool useLens = st.lensEnabled && st.lutSrv[0] && st.lutSrv[1] && st.lutCaSrv[0] && st.lutCaSrv[1];
-			ctx->PSSetShader(useLens ? st.psLens.Get() : st.psLayer.Get(), nullptr, 0);
+			const bool useLens = st.lensEnabled && st.lutSrv[0] && st.lutSrv[1] && st.lutCaSrv[0] && st.lutCaSrv[1] && st.psLensAtw;
+			ctx->PSSetShader(useLens ? st.psLensAtw.Get() : st.psLayer.Get(), nullptr, 0);
+			ID3D11Buffer* acb[1] = {st.atwCb.Get()};
+			if (useLens) ctx->PSSetConstantBuffers(1, 1, acb);
 			for (int e = 0; e < 2; ++e) {
 				D3D11_VIEWPORT vp{static_cast<float>(e * halfW), 0.0f, static_cast<float>(halfW), static_cast<float>(fullH), 0.0f, 1.0f};
 				ctx->RSSetViewports(1, &vp);
-				ID3D11ShaderResourceView* srcEye = drawAtw ? st.atwSrv[e].Get() : st.eyeSrv[e].Get();
+				ID3D11ShaderResourceView* srcEye = st.eyeSrv[e].Get();
 				if (useLens) {
+					upload_atw_cb(ctx, st.atwCb.Get(), localMatF[e]);
 					ID3D11ShaderResourceView* srvs[3] = {srcEye, st.lutSrv[e].Get(), st.lutCaSrv[e].Get()};
 					ctx->PSSetShaderResources(0, 3, srvs);
 				} else {
@@ -1775,9 +1805,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 			w->winLoopTotal++;
 			w->winAlvrPresents++;
 			w->winRenderMs += drawCpuMs + po.presentCallMs;
-			w->winVsyncMs += po.presentFenceWaitMs;
 			if (po.presentRet != ALVR_OK) w->winPresentErr++;
-			if (!po.fenceOk) w->winVsyncErr++;
 		}
 		if (sceneNew) lastPresentedSceneVer = curSceneVer;
 
@@ -1788,7 +1816,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 		sumPredMs += predSecD * 1000.0;
 		sumDrawCpuMs += drawCpuMs;
 		sumPresentMs += po.presentCallMs;
-		sumFenceMs += po.presentFenceWaitMs;
+		sumFenceMs += fw.presentFenceWaitMs;
 
 		if (statTicks >= 250) {
 			const double nowS = pose_qpc_sec();
@@ -2133,7 +2161,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		}
 		if (it != st.syncCache.end() && it->second.mutex) {
 			const bool v2Pipe = (st.lvr.worker && st.lvr.worker->pipelineV2);
-			HRESULT hr = it->second.mutex->AcquireSync(0, v2Pipe ? 0 : 10);
+			HRESULT hr = it->second.mutex->AcquireSync(0, v2Pipe ? 1 : 10);
 			st.lastSyncHr = static_cast<uint32_t>(hr);
 			if (hr == S_OK) {
 				syncLocked = true;
@@ -2529,7 +2557,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag layered-v2-clean");
+	log_msg(1, "lvr009c build-tag layered-v2-exp3-fused");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 
