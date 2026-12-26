@@ -1,13 +1,19 @@
 // Elevated Windows service helper for Vive Pro 2 driver on Windows.
 // Applies and verifies GPU scheduling priority class REALTIME (5) and CPU
 // HIGH_PRIORITY_CLASS on SteamVR's vrserver.exe and vrcompositor.exe (the host of
-// lvr009), and enables SeIncreaseBasePriorityPrivilege on their tokens.
-// Designed after HTC's ViveAgentService -> ViveVRCompositorHelper chain, but as a
-// single small service with no IPC surface and a local log of verified values.
+// lvr009). Also reads lvr009's active-game hint from Global\VP2GamePrioHintV1 and
+// boosts the hinted scene game process to GPU priority 4 (High, below compositor 5)
+// and CPU HIGH_PRIORITY_CLASS, restoring its original priorities when the hint
+// clears, changes, or goes stale.
+// Designed after HTC's ViveAgentService -> ViveVRCompositorHelper chain, with a
+// local log of verified values and a single seqlock shared-memory hint input.
 
 #include <windows.h>
 #include <winsvc.h>
 #include <tlhelp32.h>
+#include <sddl.h>
+
+#include "game_prio_hint.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -25,6 +31,8 @@ constexpr wchar_t kLogDir[] = L"C:\\ProgramData\\VivePro2-Driver";
 constexpr wchar_t kLogPath[] = L"C:\\ProgramData\\VivePro2-Driver\\prio-helper.log";
 constexpr DWORD kGpuPrioRealtime = 5;
 constexpr DWORD kCpuPrioHigh = HIGH_PRIORITY_CLASS;
+constexpr DWORD kGameGpuPrio = 4; // High, one step below compositor's Realtime (5)
+constexpr DWORD kGameCpuPrio = HIGH_PRIORITY_CLASS;
 constexpr unsigned long long kMaxLogBytes = 4ull * 1024ull * 1024ull;
 
 using D3DKMTSetGpuPrioFn = long(__stdcall*)(HANDLE, DWORD);
@@ -109,9 +117,231 @@ bool enable_token_privilege(HANDLE hToken, const wchar_t* name, DWORD* outErr) {
 
 struct ProcState {
 	FILETIME createTime{};
-	bool privilegeLogged = false;
 	bool appliedLogged = false;
+	bool gameBoosted = false;
+	bool gameGpuBeforeValid = false;
+	DWORD gameGpuBefore = 0;
+	DWORD gameCpuBefore = 0;
+	bool gameFailLogged = false;
 };
+
+HANDLE g_hintMap = nullptr;
+vp2_prio_hint::SharedBlock* g_hintView = nullptr;
+
+bool same_time(const FILETIME& a, const FILETIME& b);
+
+bool is_excluded_game_basename(const wchar_t* name) {
+	if (!name || !name[0]) return true;
+	static const wchar_t* const kExcluded[] = {
+		L"system", L"lsass.exe", L"csrss.exe", L"smss.exe", L"wininit.exe", L"winlogon.exe",
+		L"services.exe", L"svchost.exe", L"explorer.exe", L"steam.exe",
+		L"vrserver.exe", L"vrcompositor.exe", L"vrmonitor.exe", L"vrdashboard.exe",
+		L"vrstartup.exe", L"vrwebhelper.exe", L"steamtours.exe", L"fpsvr.exe", L"openhouse-overlay.exe",
+	};
+	for (const wchar_t* x : kExcluded) {
+		if (_wcsicmp(name, x) == 0) return true;
+	}
+	return false;
+}
+
+bool path_is_under_dir_ci(const wchar_t* path, const wchar_t* dir) {
+	if (!path || !dir) return false;
+	const size_t n = wcslen(dir);
+	if (n == 0) return false;
+	if (_wcsnicmp(path, dir, n) != 0) return false;
+	return dir[n - 1] == L'\\' || path[n] == L'\\' || path[n] == L'\0';
+}
+
+bool game_image_path_ok(HANDLE hProc, const wchar_t* expectedBase) {
+	wchar_t path[1024] = {};
+	DWORD sz = static_cast<DWORD>(_countof(path));
+	if (!QueryFullProcessImageNameW(hProc, 0, path, &sz) || sz == 0) return false;
+	if (path[1] != L':') return false;
+	const wchar_t* base = wcsrchr(path, L'\\');
+	base = base ? base + 1 : path;
+	if (_wcsicmp(base, expectedBase) != 0) return false;
+	wchar_t winDir[MAX_PATH] = {};
+	UINT wn = GetWindowsDirectoryW(winDir, MAX_PATH);
+	if (wn == 0 || wn >= MAX_PATH) return false;
+	return !path_is_under_dir_ci(path, winDir);
+}
+
+bool create_hint_mapping_named(const wchar_t* name, HANDLE& outMap, vp2_prio_hint::SharedBlock*& outView) {
+	outMap = nullptr;
+	outView = nullptr;
+	SECURITY_ATTRIBUTES sa{};
+	sa.nLength = sizeof(sa);
+	sa.bInheritHandle = FALSE;
+	PSECURITY_DESCRIPTOR sd = nullptr;
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;BU)", SDDL_REVISION_1, &sd, nullptr)) {
+		return false;
+	}
+	sa.lpSecurityDescriptor = sd;
+	HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
+		static_cast<DWORD>(sizeof(vp2_prio_hint::SharedBlock)), name);
+	const DWORD createErr = GetLastError();
+	LocalFree(sd);
+	if (!hMap) return false;
+	auto* view = static_cast<vp2_prio_hint::SharedBlock*>(
+		MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(vp2_prio_hint::SharedBlock)));
+	if (!view) {
+		CloseHandle(hMap);
+		return false;
+	}
+	if (createErr != ERROR_ALREADY_EXISTS) {
+		view->seq = 0;
+		vp2_prio_hint::write_block(view, 0, GetTickCount64(), L"");
+	}
+	outMap = hMap;
+	outView = view;
+	return true;
+}
+
+bool init_service_hint_mapping() {
+	if (g_hintView) return true;
+	if (!create_hint_mapping_named(vp2_prio_hint::kMappingName, g_hintMap, g_hintView)) {
+		log_line(L"hint mapping create failed %ls gle=%lu", vp2_prio_hint::kMappingName, GetLastError());
+		return false;
+	}
+	return true;
+}
+
+uint32_t resolve_hint_target(HANDLE& outProc, const vp2_prio_hint::SharedBlock& h) {
+	outProc = nullptr;
+	if (h.pid == 0 || h.imageName[0] == L'\0') return 0;
+	if (is_excluded_game_basename(h.imageName)) return 0;
+
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE) return 0;
+	bool foundMatch = false;
+	wchar_t liveBase[64] = {};
+	PROCESSENTRY32W pe{};
+	pe.dwSize = sizeof(pe);
+	if (Process32FirstW(snap, &pe)) {
+		do {
+			if (pe.th32ProcessID == h.pid) {
+				if (_wcsicmp(pe.szExeFile, h.imageName) == 0) {
+					foundMatch = true;
+					wcsncpy_s(liveBase, pe.szExeFile, _TRUNCATE);
+				}
+				break;
+			}
+		} while (Process32NextW(snap, &pe));
+	}
+	CloseHandle(snap);
+	if (!foundMatch || is_excluded_game_basename(liveBase)) return 0;
+
+	HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+		FALSE, h.pid);
+	if (!hProc) return 0;
+	if (!game_image_path_ok(hProc, liveBase)) {
+		CloseHandle(hProc);
+		return 0;
+	}
+	outProc = hProc;
+	return h.pid;
+}
+
+void restore_game_boost(DWORD pid, ProcState& ps, const wchar_t* why) {
+	if (!ps.gameBoosted) return;
+	HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+		FALSE, pid);
+	if (hProc) {
+		init_d3dkmt();
+		if (ps.gameGpuBeforeValid && g_setGpuPrio) g_setGpuPrio(hProc, ps.gameGpuBefore);
+		if (ps.gameCpuBefore != 0) SetPriorityClass(hProc, ps.gameCpuBefore);
+		DWORD gpuAfter = 0xffffffffu;
+		if (g_getGpuPrio) g_getGpuPrio(hProc, &gpuAfter);
+		DWORD cpuAfter = GetPriorityClass(hProc);
+		log_line(L"game boost restored pid=%lu (%ls): gpuAfter=0x%lx cpuAfter=0x%lx", pid, why,
+			static_cast<unsigned long>(gpuAfter), static_cast<unsigned long>(cpuAfter));
+		CloseHandle(hProc);
+	}
+	ps.gameBoosted = false;
+	ps.gameFailLogged = false;
+}
+
+void update_game_boost(std::map<DWORD, ProcState>& tracked) {
+	if (!g_hintView) return;
+	vp2_prio_hint::SharedBlock h{};
+	bool readOk = vp2_prio_hint::read_consistent(g_hintView, &h);
+	const uint64_t nowTick = GetTickCount64();
+	bool fresh = readOk && (nowTick >= h.tickMs) && ((nowTick - h.tickMs) <= vp2_prio_hint::kStaleMs);
+	bool validHint = fresh && h.magic == vp2_prio_hint::kMagic && h.pid != 0 && h.imageName[0] != L'\0';
+
+	HANDLE hTarget = nullptr;
+	uint32_t targetPid = 0;
+	if (validHint) {
+		targetPid = resolve_hint_target(hTarget, h);
+		if (!targetPid && hTarget) { CloseHandle(hTarget); hTarget = nullptr; }
+	}
+
+	for (auto& kv : tracked) {
+		if (kv.second.gameBoosted && kv.first != targetPid) {
+			restore_game_boost(kv.first, kv.second, targetPid ? L"hint switched" : L"hint cleared/stale");
+		}
+	}
+
+	if (targetPid && hTarget) {
+		ProcState& ps = tracked[targetPid];
+		FILETIME ct{}, et{}, kt{}, ut{};
+		if (GetProcessTimes(hTarget, &ct, &et, &kt, &ut)) {
+			if (!same_time(ps.createTime, ct)) ps = ProcState{};
+			ps.createTime = ct;
+		}
+		init_d3dkmt();
+		if (!ps.gameBoosted) {
+			DWORD gpu0 = 0xffffffffu;
+			long gpuGet0 = g_getGpuPrio ? g_getGpuPrio(hTarget, &gpu0) : -1;
+			ps.gameGpuBefore = gpu0;
+			ps.gameGpuBeforeValid = (gpuGet0 == 0 && gpu0 <= kGpuPrioRealtime);
+			ps.gameCpuBefore = GetPriorityClass(hTarget);
+		}
+		DWORD gpuBefore = 0xffffffffu;
+		if (g_getGpuPrio) g_getGpuPrio(hTarget, &gpuBefore);
+		DWORD cpuBefore = GetPriorityClass(hTarget);
+		if (gpuBefore != kGameGpuPrio || cpuBefore != kGameCpuPrio) {
+			if (g_setGpuPrio) g_setGpuPrio(hTarget, kGameGpuPrio);
+			SetPriorityClass(hTarget, kGameCpuPrio);
+		}
+		DWORD gpuAfter = 0xffffffffu;
+		long gpuGetA = g_getGpuPrio ? g_getGpuPrio(hTarget, &gpuAfter) : -1;
+		DWORD cpuAfter = GetPriorityClass(hTarget);
+		if (!ps.gameBoosted || gpuBefore != kGameGpuPrio || cpuBefore != kGameCpuPrio
+			|| gpuAfter != kGameGpuPrio || cpuAfter != kGameCpuPrio) {
+			log_line(L"game boost pid=%lu before=0x%lx(after=0x%lx getNt=0x%08lx) cpu=0x%lx->0x%lx boostOk=%d",
+				static_cast<unsigned long>(targetPid), static_cast<unsigned long>(gpuBefore), static_cast<unsigned long>(gpuAfter),
+				static_cast<unsigned long>(gpuGetA), static_cast<unsigned long>(cpuBefore),
+				static_cast<unsigned long>(cpuAfter),
+				(gpuAfter == kGameGpuPrio && cpuAfter == kGameCpuPrio) ? 1 : 0);
+		}
+		ps.gameBoosted = true;
+		ps.gameFailLogged = false;
+		CloseHandle(hTarget);
+	} else if (validHint && h.pid != 0) {
+		// Hint named a plausible game PID, but live process validation refused it: log once per pid.
+		HANDLE snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		bool aliveNow = false;
+		if (snap2 != INVALID_HANDLE_VALUE) {
+			PROCESSENTRY32W pe2{};
+			pe2.dwSize = sizeof(pe2);
+			if (Process32FirstW(snap2, &pe2)) {
+				do {
+					if (pe2.th32ProcessID == h.pid) { aliveNow = true; break; }
+				} while (Process32NextW(snap2, &pe2));
+			}
+			CloseHandle(snap2);
+		}
+		if (aliveNow) {
+			ProcState& ps = tracked[h.pid];
+			if (!ps.gameFailLogged) {
+				log_line(L"game boost refused for pid=%lu hintName=%ls (exited/mismatch/system path)", static_cast<unsigned long>(h.pid), h.imageName);
+				ps.gameFailLogged = true;
+			}
+		}
+	}
+}
 
 bool same_time(const FILETIME& a, const FILETIME& b) {
 	return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
@@ -162,19 +392,6 @@ void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tra
 		if (gpuAfter == kGpuPrioRealtime && cpuAfter == kCpuPrioHigh) ps.appliedLogged = true;
 	}
 
-	if (!ps.privilegeLogged) {
-		HANDLE hTok = nullptr;
-		if (OpenProcessToken(hProc, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) {
-			DWORD perr = 0;
-			bool ok = enable_token_privilege(hTok, L"SeIncreaseBasePriorityPrivilege", &perr);
-			log_line(L"%ls pid=%lu enable SeIncreaseBasePriorityPrivilege ok=%d gle=%lu",
-				name, pid, ok ? 1 : 0, perr);
-			CloseHandle(hTok);
-		} else {
-			log_line(L"%ls pid=%lu OpenProcessToken failed gle=%lu", name, pid, GetLastError());
-		}
-		ps.privilegeLogged = true;
-	}
 	CloseHandle(hProc);
 }
 
@@ -196,6 +413,8 @@ void run_pass(std::map<DWORD, ProcState>& tracked) {
 		} while (Process32NextW(snap, &pe));
 	}
 	CloseHandle(snap);
+
+	update_game_boost(tracked);
 
 	// Prune exited PIDs so PID reuse and map size stay bounded.
 	for (auto it = tracked.begin(); it != tracked.end();) {
@@ -250,13 +469,15 @@ void WINAPI service_main(DWORD, LPWSTR*) {
 	SetServiceStatus(g_serviceHandle, &g_serviceStatus);
 
 	enable_self_debug_privilege();
+	init_service_hint_mapping();
 	g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
 	g_serviceStatus.dwCurrentState = SERVICE_RUNNING;
 	g_serviceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
 	g_serviceStatus.dwWaitHint = 0;
 	SetServiceStatus(g_serviceHandle, &g_serviceStatus);
-	log_line(L"service started; watching vrserver.exe and vrcompositor.exe");
+	log_line(L"service started; watching vrserver.exe and vrcompositor.exe; game hint map=%d name=%ls",
+		g_hintView ? 1 : 0, vp2_prio_hint::kMappingName);
 
 	std::map<DWORD, ProcState> tracked;
 	while (g_stopEvent && WaitForSingleObject(g_stopEvent, 500) == WAIT_TIMEOUT) {
@@ -392,11 +613,68 @@ int wmain(int argc, wchar_t** argv) {
 		if (_wcsicmp(argv[1], L"--once") == 0) {
 			g_consoleMode = true;
 			enable_self_debug_privilege();
+			init_service_hint_mapping();
 			std::map<DWORD, ProcState> tracked;
 			run_pass(tracked);
 			return 0;
 		}
+		if (_wcsicmp(argv[1], L"--self-test") == 0) {
+			g_consoleMode = true;
+			bool ok = true;
+			wchar_t localName[128];
+			swprintf_s(localName, _countof(localName), L"Local\\VP2GamePrioHintSelfTest_%lu", GetCurrentProcessId());
+			HANDLE hMap = nullptr;
+			vp2_prio_hint::SharedBlock* view = nullptr;
+			bool created = create_hint_mapping_named(localName, hMap, view);
+			printf("self-test mapping created=%d name=%ls\n", created ? 1 : 0, localName);
+			ok = ok && created;
+
+			vp2_prio_hint::write_block(view, 12345, 1000000ull, L"Pistol Whip.exe");
+			vp2_prio_hint::SharedBlock rb{};
+			bool rOk = vp2_prio_hint::read_consistent(view, &rb);
+			bool fieldsOk = rOk && rb.magic == vp2_prio_hint::kMagic && rb.pid == 12345
+				&& rb.tickMs == 1000000ull && wcscmp(rb.imageName, L"Pistol Whip.exe") == 0 && (rb.seq % 2 == 0);
+			printf("self-test roundtrip readOk=%d fieldsOk=%d seq=%llu pid=%lu tickMs=%llu name=%ls\n",
+				rOk ? 1 : 0, fieldsOk ? 1 : 0, static_cast<unsigned long long>(rb.seq),
+				static_cast<unsigned long>(rb.pid), static_cast<unsigned long long>(rb.tickMs), rb.imageName);
+			ok = ok && fieldsOk;
+
+			for (int i = 0; i < 200; ++i) {
+				vp2_prio_hint::write_block(view, static_cast<uint32_t>(1000 + i), static_cast<uint64_t>(2000000 + i), L"Game.exe");
+				vp2_prio_hint::SharedBlock tmp{};
+				bool oneOk = vp2_prio_hint::read_consistent(view, &tmp)
+					&& tmp.pid == static_cast<uint32_t>(1000 + i) && (tmp.seq % 2 == 0);
+				if (!oneOk) ok = false;
+			}
+			printf("self-test 200 consecutive seqlock writes consistent: %d\n", ok ? 1 : 0);
+
+			struct NameCase { const wchar_t* name; bool expectedExcluded; };
+			const NameCase cases[] = {
+				{L"lsass.exe", true}, {L"svchost.exe", true}, {L"vrserver.exe", true},
+				{L"vrcompositor.exe", true}, {L"steamtours.exe", true}, {L"fpsVR.exe", true},
+				{L"Pistol Whip.exe", false}, {L"CYBRID-Win64-Shipping.exe", false}, {L"", true},
+			};
+			int exclPass = 0, exclTotal = 0;
+			for (const auto& c : cases) {
+				bool got = is_excluded_game_basename(c.name);
+				++exclTotal;
+				if (got == c.expectedExcluded) ++exclPass;
+				else ok = false;
+			}
+			printf("self-test exclude-name cases passed=%d/%d\n", exclPass, exclTotal);
+
+			bool p1 = path_is_under_dir_ci(L"C:\\Windows\\System32\\foo.exe", L"C:\\Windows");
+			bool p2 = path_is_under_dir_ci(L"C:\\Games\\Game.exe", L"C:\\Windows");
+			bool p3 = path_is_under_dir_ci(L"C:\\Windows2\\game.exe", L"C:\\Windows");
+			printf("self-test path-boundary checks: sys32=%d(other win) game=%d(other win) win2=%d(other win)\n", p1 ? 1 : 0, p2 ? 1 : 0, p3 ? 1 : 0);
+			ok = ok && p1 && !p2 && !p3;
+
+			if (view) UnmapViewOfFile(view);
+			if (hMap) CloseHandle(hMap);
+			printf("SELF-TEST %s\n", ok ? "PASS" : "FAIL");
+			return ok ? 0 : 1;
+		}
 	}
-	wprintf(L"Usage: vp2-prio-helper.exe [--install | --uninstall | --once | --service]\n");
+	wprintf(L"Usage: vp2-prio-helper.exe [--install | --uninstall | --once | --self-test | --service]\n");
 	return 2;
 }

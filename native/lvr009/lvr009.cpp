@@ -37,6 +37,7 @@
 #include "LiquidVR.h"
 #include "../vsync-core/timing_core.hpp"
 #include "../vsync-core/panel_backend.hpp"
+#include "../prio-helper/game_prio_hint.h"
 
 using Microsoft::WRL::ComPtr;
 using LayerPerEye = vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t;
@@ -359,6 +360,10 @@ struct State {
 	bool smInit = false;
 	double smLastQpc = 0.0;
 	std::unordered_map<uint32_t, bool> pidIsCompCache;
+	std::atomic<uint32_t> hintCandidatePid{0};
+	uint32_t hintNewPid = 0;
+	double hintNewFirstSec = 0.0;
+	std::unordered_map<uint32_t, bool> pidExcludedHintCache;
 	uint64_t winAtwSkippedComp = 0;
 	double atwMatL[16] = {1.0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 	float atwMatF[2][20] = {{1.0f,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,1.0f,0,0,0},{1.0f,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,1.0f,0,0,0}};
@@ -795,6 +800,103 @@ static bool is_compositor_pid(State& st, uint32_t pid) {
 	}
 	st.pidIsCompCache[pid] = isComp;
 	return isComp;
+}
+
+// Non-game processes that own 009 texture sets (SteamVR compositor/server binaries and SteamVR Home
+// steamtours.exe). Home is excluded so game-prio boost targets games; adjust here to include Home.
+bool pid_excluded_from_game_hint(State& st, uint32_t pid) {
+	if (pid == 0 || pid == GetCurrentProcessId()) return true;
+	auto it = st.pidExcludedHintCache.find(pid);
+	if (it != st.pidExcludedHintCache.end()) return it->second;
+	bool excluded = true;
+	HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (hp) {
+		wchar_t path[512] = {};
+		DWORD sz = static_cast<DWORD>(_countof(path));
+		if (QueryFullProcessImageNameW(hp, 0, path, &sz) && sz > 0) {
+			const wchar_t* base = wcsrchr(path, L'\\');
+			base = base ? base + 1 : path;
+			static const wchar_t* const kSkip[] = {
+				L"vrserver.exe", L"vrcompositor.exe", L"vrstartup.exe", L"vrmonitor.exe",
+				L"vrdashboard.exe", L"vrwebhelper.exe", L"steamtours.exe",
+			};
+			excluded = false;
+			for (const wchar_t* s : kSkip) {
+				if (_wcsicmp(base, s) == 0) { excluded = true; break; }
+			}
+		}
+		CloseHandle(hp);
+	}
+	st.pidExcludedHintCache[pid] = excluded;
+	return excluded;
+}
+
+void game_prio_hint_publish_loop() {
+	vp2_prio_hint::SharedBlock* view = nullptr;
+	HANDLE hMap = nullptr;
+	bool loggedWait = false;
+	uint32_t lastLoggedPid = 0xffffffffu;
+	int rounds = 0;
+	for (;;) {
+		// Re-open periodically so a prio-helper service restart (new section object) is picked up.
+		if (view && (rounds % 15 == 14)) {
+			UnmapViewOfFile(view);
+			view = nullptr;
+			if (hMap) { CloseHandle(hMap); hMap = nullptr; }
+		}
+		++rounds;
+
+		if (!view) {
+			hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, vp2_prio_hint::kMappingName);
+			if (hMap) {
+				view = static_cast<vp2_prio_hint::SharedBlock*>(MapViewOfFile(hMap,
+					FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(vp2_prio_hint::SharedBlock)));
+				if (!view) { CloseHandle(hMap); hMap = nullptr; }
+			}
+			if (!view) {
+				if (!loggedWait) {
+					log_msg(1, "lvr009c game-prio hint publisher waiting for mapping %ls (ok until prio-helper updated)",
+						vp2_prio_hint::kMappingName);
+					loggedWait = true;
+				}
+				Sleep(1000);
+				continue;
+			}
+			loggedWait = false;
+			log_msg(1, "lvr009c game-prio hint publisher connected to %ls", vp2_prio_hint::kMappingName);
+		}
+
+		State& st = g_state();
+		uint32_t pid = st.hintCandidatePid.load(std::memory_order_relaxed);
+		wchar_t baseName[vp2_prio_hint::kImageNameMax] = {};
+		if (pid != 0) {
+			bool alive = false;
+			HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+			if (hp) {
+				alive = (WaitForSingleObject(hp, 0) == WAIT_TIMEOUT);
+				wchar_t path[512] = {};
+				DWORD sz = static_cast<DWORD>(_countof(path));
+				if (alive && QueryFullProcessImageNameW(hp, 0, path, &sz) && sz > 0) {
+					const wchar_t* base = wcsrchr(path, L'\\');
+					base = base ? base + 1 : path;
+					wcsncpy_s(baseName, base, _TRUNCATE);
+				} else {
+					alive = false;
+				}
+				CloseHandle(hp);
+			}
+			if (!alive || baseName[0] == L'\0') pid = 0;
+		}
+		vp2_prio_hint::write_block(view, pid, GetTickCount64(), pid ? baseName : L"");
+
+		if (pid != lastLoggedPid) {
+			char nameUtf8[256] = {};
+			if (pid) WideCharToMultiByte(CP_UTF8, 0, baseName, -1, nameUtf8, sizeof(nameUtf8), nullptr, nullptr);
+			log_msg(1, "lvr009c game-prio hint publish pid=%u name=%s", pid, nameUtf8);
+			lastLoggedPid = pid;
+		}
+		Sleep(1000);
+	}
 }
 
 size_t render_eye_layers_to_targets(State& st) {
@@ -2066,6 +2168,11 @@ void SelfDirectMode::DestroyAllSwapTextureSets(uint32_t unPid) {
 		return s.pid == unPid;
 	}), st.sets.end());
 	size_t removed = before - st.sets.size();
+	if (st.hintCandidatePid.load(std::memory_order_relaxed) == unPid && unPid != 0) {
+		st.hintCandidatePid.store(0, std::memory_order_relaxed);
+		log_msg(1, "lvr009c game-prio hint candidate cleared on DestroyAllSwapTextureSets pid=%u", unPid);
+	}
+	if (st.hintNewPid == unPid) st.hintNewPid = 0;
 	if (removed || st.postCalls < 20) {
 		log_msg(1, "lvr009c DestroyAllSwapTextureSets pid=%u removed=%zu tid=%lu", unPid, removed, GetCurrentThreadId());
 	}
@@ -2122,6 +2229,27 @@ void SelfDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
 			(unsigned long long)l.hTexture, (unsigned long long)l.hDepthTexture, l.bounds.uMin, l.bounds.vMin, l.bounds.uMax, l.bounds.vMax,
 			l.flHmdPosePredictionTimeInSecondsFromNow, l.mHmdPose.m[0][3], l.mHmdPose.m[1][3], l.mHmdPose.m[2][3],
 			(unsigned long long)r.hTexture);
+	}
+	{
+		uint32_t cand = owner_pid_for_handle(st, perEye[0].hTexture);
+		if (!cand) cand = owner_pid_for_handle(st, perEye[1].hTexture);
+		if (cand && !pid_excluded_from_game_hint(st, cand)) {
+			const uint32_t cur = st.hintCandidatePid.load(std::memory_order_relaxed);
+			if (cur == 0 || cand == cur) {
+				if (cur != cand) {
+					st.hintCandidatePid.store(cand, std::memory_order_relaxed);
+					log_msg(1, "lvr009c game-prio hint candidate set pid=%u", cand);
+				}
+				st.hintNewPid = 0;
+			} else if (st.hintNewPid != cand) {
+				st.hintNewPid = cand;
+				st.hintNewFirstSec = pose_qpc_sec();
+			} else if (pose_qpc_sec() - st.hintNewFirstSec >= 0.5) {
+				st.hintCandidatePid.store(cand, std::memory_order_relaxed);
+				st.hintNewPid = 0;
+				log_msg(1, "lvr009c game-prio hint candidate switched pid=%u", cand);
+			}
+		}
 	}
 }
 
@@ -2557,9 +2685,14 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag layered-v2-exp3-fused");
+	log_msg(1, "lvr009c build-tag layered-v2-prio-hint-1");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
+	static std::atomic<bool> s_hintPublisherStarted{false};
+	bool expectedStart = false;
+	if (s_hintPublisherStarted.compare_exchange_strong(expectedStart, true)) {
+		std::thread(game_prio_hint_publish_loop).detach();
+	}
 
 	if (lutL && lutR && lutSize > 1) {
 		init_d3d_only(modeW, modeH, lutL, lutR, lutSize);
