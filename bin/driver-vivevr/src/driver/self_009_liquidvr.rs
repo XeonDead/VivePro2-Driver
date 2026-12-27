@@ -35,6 +35,7 @@ const PIPELINE_V2: Setting<bool> = setting!("vivepro2", "liquidvr009PipelineV2")
 const V2_VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
 const V2_PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 const V2_DRAW_PHASE_MS: Setting<f32> = setting!("vivepro2", "liquidvr009V2PhaseMs");
+const ATW_SCANOUT_SPAN_MS: Setting<f32> = setting!("vivepro2", "liquidvr009AtwScanoutMs");
 type VsyncCallback = extern "C" fn(f64);
 type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
 
@@ -62,6 +63,7 @@ type Lvr009SetHtcVsyncFn = unsafe extern "C" fn(i32);
 type Lvr009SetPipelineV2Fn = unsafe extern "C" fn(i32);
 type Lvr009SetPhotonTimingFn = unsafe extern "C" fn(f32, f32);
 type Lvr009SetV2DrawPhaseMsFn = unsafe extern "C" fn(f32);
+type Lvr009SetAtwScanoutSpanMsFn = unsafe extern "C" fn(f32);
 
 static POSE_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
 
@@ -288,6 +290,20 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 		if let Ok(set_ph) = lib.get::<Lvr009SetV2DrawPhaseMsFn>(b"lvr009_set_v2_draw_phase_ms") {
 			set_ph(phase_ms);
 			info!("lvr009 liquidvr009V2PhaseMs={phase_ms} passed to lvr009");
+		}
+		let raw_scan_ms = ATW_SCANOUT_SPAN_MS.get();
+		let scan_ms = if raw_scan_ms.is_finite() && raw_scan_ms > 0.0 {
+			raw_scan_ms.min(20.0)
+		} else {
+			0.0
+		};
+		if let Ok(set_as) =
+			lib.get::<Lvr009SetAtwScanoutSpanMsFn>(b"lvr009_set_atw_scanout_span_ms")
+		{
+			set_as(scan_ms);
+			info!("lvr009 liquidvr009AtwScanoutMs={scan_ms} passed to lvr009");
+		} else if scan_ms != 0.0 {
+			warn!("lvr009 missing optional export lvr009_set_atw_scanout_span_ms; rolling scanout ATW ignored");
 		}
 		if AUTO_BRIGHTNESS.get() {
 			if let Ok(set_lum_cb) = lib.get::<Lvr009SetLumCbFn>(b"lvr009_set_luminance_callback") {
