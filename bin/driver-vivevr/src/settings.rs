@@ -35,6 +35,14 @@ macro_rules! impl_setting {
 				}
 				v
 			}
+			pub fn get_or(&self, default: $ty) -> $ty {
+				let mut err = EVRSettingsError::VRSettingsError_None;
+				let v = SETTINGS.$get_meth(self.0, self.1, &mut err);
+				if err != EVRSettingsError::VRSettingsError_None {
+					return default;
+				}
+				v
+			}
 			pub fn set(&self, value: $ty) {
 				let mut err = EVRSettingsError::VRSettingsError_None;
 				SETTINGS.$set_meth(self.0, self.1, value, &mut err);

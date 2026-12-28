@@ -84,8 +84,8 @@ extern "C" fn on_lvr_pose(pred_sec: f32, out_mat: *mut f32, out_meta: *mut f32) 
 		}
 	}
 	if let Some(host) = POSE_HOST.get() {
-		let mut poses: [TrackedDevicePose_t; 16] = unsafe { std::mem::zeroed() };
-		host.GetRawTrackedDevicePoses(pred_sec, poses.as_mut_ptr(), 16);
+		let mut poses: [TrackedDevicePose_t; 1] = unsafe { std::mem::zeroed() };
+		host.GetRawTrackedDevicePoses(pred_sec, poses.as_mut_ptr(), 1);
 		let p = &poses[0];
 		unsafe {
 			std::ptr::copy_nonoverlapping(
@@ -298,7 +298,7 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			set_ph(phase_ms);
 			info!("lvr009 liquidvr009V2PhaseMs={phase_ms} passed to lvr009");
 		}
-		let raw_scan_ms = ATW_SCANOUT_SPAN_MS.get();
+		let raw_scan_ms = ATW_SCANOUT_SPAN_MS.get_or(-1.0);
 		let scan_ms =
 			super::scanout_setting::resolve_atw_scanout_span_ms(raw_scan_ms, mode.scanout_time_s);
 		info!(
