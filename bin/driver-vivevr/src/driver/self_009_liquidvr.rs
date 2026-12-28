@@ -1,3 +1,10 @@
+// Monado credits (BSL-1.0, full text in LICENSES/BSL-1.0.txt):
+// - LUT texel grid convention (u = gx/(N-1), v = gy/(N-1)) matches Monado render_distortion.c:
+//   Copyright 2019-2026, Collabora, Ltd.
+// - Per-device rolling scanout span reference: Monado vive_common.c vive_variant_scanout_info:
+//   Copyright 2020-2021, Collabora, Ltd. and Copyright 2025, Beyley Cardellio.
+//   Mode scanout durations here were independently measured from VP2 EDIDs (2026-12-23).
+
 use std::{
 	ffi::{c_char, c_void, CStr},
 	path::PathBuf,
@@ -292,11 +299,13 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			info!("lvr009 liquidvr009V2PhaseMs={phase_ms} passed to lvr009");
 		}
 		let raw_scan_ms = ATW_SCANOUT_SPAN_MS.get();
-		let scan_ms = if raw_scan_ms.is_finite() && raw_scan_ms > 0.0 {
-			raw_scan_ms.min(20.0)
-		} else {
-			0.0
-		};
+		let scan_ms =
+			super::scanout_setting::resolve_atw_scanout_span_ms(raw_scan_ms, mode.scanout_time_s);
+		info!(
+			"lvr009 liquidvr009AtwScanoutMs raw={raw_scan_ms} resolved={scan_ms} ms for mode {} (EDID scanout {:.6} ms)",
+			mode.id,
+			mode.scanout_time_s * 1000.0
+		);
 		if let Ok(set_as) =
 			lib.get::<Lvr009SetAtwScanoutSpanMsFn>(b"lvr009_set_atw_scanout_span_ms")
 		{

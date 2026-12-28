@@ -131,6 +131,18 @@ I dont have enough motivation making this thing work for everyone/adding feature
 
 You can, however, help me to develop this motivation, here: https://patreon.com/0lach
 
+# Third-party code and license notices
+
+This project is licensed under GPL-2.0 (see `LICENSE`), with portions derived from **Monado** retaining their **Boost Software License 1.0 (BSL-1.0)** license (BSL-1.0 is a permissive, GPL-compatible license). Full BSL-1.0 license text is included in `LICENSES/BSL-1.0.txt`. Upstream project: https://gitlab.freedesktop.org/monado/monado
+
+| Where Monado is used in this tree | Monado source files | Monado copyright notices (from upstream files) | How used |
+|---|---|---|---|
+| `crates/lens-distortion/src/htc.rs` (`HtcLens` lens model math, models, JSON/version/intrinsics parsing) | `src/xrt/auxiliary/htc/htc_config.cpp`, `src/xrt/auxiliary/htc/htc_config.h` | `Copyright 2025-2026, Beyley Cardellio` | Equations and config parsing adapted, then corrected and verified directly against HTC's `LibLensDistortion.dll` (`distortUV`, `getGrowForUndistort`, `getIntrinsic`); Monado-derived portions stay under BSL-1.0. |
+| `native/vsync-core/atw_scanout.hpp`, `native/lvr009/lvr009.cpp` (`AtwUv` / `PSLensAtw` and V2 worker begin/end scanout pose horizons), and scanout ratio default reference | `src/xrt/auxiliary/render/shaders/distortion.comp`, `src/xrt/compositor/main/comp_renderer.c`, `src/xrt/auxiliary/vive/vive_common.c` | `Copyright 2021-2022, Collabora Ltd.`; `Copyright 2019-2026, Collabora, Ltd.`; `Copyright 2024-2026, NVIDIA CORPORATION.`; `Copyright 2020-2021, Collabora, Ltd.`; `Copyright 2025, Beyley Cardellio` | Per-row rolling-scanout ATW idea and `(1-s)*M_begin*v + s*M_end*v` homogeneous blend (`fb023f6`), begin/end pose horizons at display start + scanout span, and `2448/2574` VP2 scanout ratio reference (`vive_common.c`). Also unit-tested in `native/vsync-core/test_timing_core.cpp`. |
+| `native/vsync-core/lens_lut.hpp`, `native/lvr009/lvr009.cpp` (`LutUv` used by `PSLens` and `PSLensAtw`), and `bin/driver-vivevr/src/driver/self_009_liquidvr.rs` LUT grid convention (`u = gx/(N-1)`) | `src/xrt/auxiliary/render/shaders/distortion.comp` (`position_to_uv` `STRETCH`/`OFFSET`), `src/xrt/auxiliary/render/render_distortion.c` (LUT grid layout, `RENDER_DISTORTION_IMAGE_DIMENSIONS = 128`) | `Copyright 2021-2022, Collabora Ltd.` (author Jakob Bornecrantz); `Copyright 2019-2026, Collabora, Ltd.` (author Jakob Bornecrantz) | Exact bilinear LUT texel-center stretch/offset mapping for a 128×128 LUT sampled at `i/(N-1)` grid nodes; LUT grid convention (`gx/(N-1)`). |
+
+Monado was also **read as design reference only** (documented in `WINDOWS.md`, no code copied): `comp_compositor.c` layer commit/draw behavior (no frame generation on app frame drops), `render_util.c` orientation-only time-warp matrix reference, `m_predict.c` / `m_relation_history` pose extrapolation approach (constant velocity, no angular acceleration), and `u_pacing_app.c` app-period pacing (OpenXR session pacing not applicable to OpenVR apps from a driver). `self_009_liquidvr.rs` also references `vive_common.c` only for the rolling scanout ratio concept; per-mode `Mode.scanout_time_s` values in `crates/vive-hid/src/lib.rs` were independently measured from live VP2 EDIDs on 2026-12-23.
+
 # Thanks
 
 https://github.com/ChristophHaag for initial OpenVR guidance, which helped me to fix some issues

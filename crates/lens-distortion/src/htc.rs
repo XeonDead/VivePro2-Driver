@@ -1,3 +1,11 @@
+// Monado-derived portions: SPDX-License-Identifier: BSL-1.0
+// Copyright 2025-2026, Beyley Cardellio
+// Lens model equations, distortion models, and JSON/version parsing adapted from Monado's
+// src/xrt/auxiliary/htc/htc_config.cpp and htc_config.h (https://gitlab.freedesktop.org/monado/monado),
+// with subsequent corrections verified directly against HTC's LibLensDistortion.dll behavior.
+// Full Boost Software License 1.0 text is included in LICENSES/BSL-1.0.txt in this repository.
+// Remaining project code is GPL-2.0 (see LICENSE); the Monado-derived portions above remain under BSL-1.0.
+
 use serde_json::Value;
 
 use crate::{DistortOutput, Error, Eye, LeftRightTopBottom, LensClient};

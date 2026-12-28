@@ -1,8 +1,12 @@
+// Tests for pure timing/scanout helpers; includes Monado-derived BSL-1.0 helpers
+// (atw_scanout.hpp, lens_lut.hpp — copyright notices in headers, LICENSES/BSL-1.0.txt).
 #include "timing_core.hpp"
 #include "panel_backend.hpp"
 #include "atw_scanout.hpp"
+#include "lens_lut.hpp"
 
 #include <cstdio>
+#include <cmath>
 #include <random>
 #include <vector>
 
@@ -133,6 +137,40 @@ int main() {
 	}
 	check(maxBlendErr < 1e-5f, "scanout shader q formula matches Monado (1-s)*begin + s*end homogeneous blend");
 
+	// LUT texel-center stretch/offset (Monado position_to_uv formula vs LUT u=i/(N-1) grid).
+	check(std::fabs(vp2core::lut_logical_uv_to_texture_uv(0.0f, 128.0f) - (0.5f / 128.0f)) < 1e-7f, "lut u=0 maps to texel 0 center");
+	check(std::fabs(vp2core::lut_logical_uv_to_texture_uv(1.0f, 128.0f) - (127.5f / 128.0f)) < 1e-6f, "lut u=1 maps to last texel center");
+	check(std::fabs(vp2core::lut_logical_uv_to_texture_uv(0.5f, 128.0f) - 0.5f) < 1e-7f, "lut u=0.5 maps to center");
+
+	// Bilinear sampling of a linear identity LUT generated at x = gx/(N-1) recovers exact u with
+	// Monado stretch/offset, whereas unshifted uv sampling has measurable half-texel grid bias.
+	const int N = 128;
+	float grid[128];
+	for (int i = 0; i < N; ++i) grid[i] = static_cast<float>(i) / static_cast<float>(N - 1);
+	auto bilinear = [&](float uTex, float vTex) {
+		auto one = [&](float t) {
+			const float pos = t * static_cast<float>(N) - 0.5f;
+			int i0 = static_cast<int>(std::floor(pos));
+			const float f = pos - std::floor(pos);
+			const int a = i0 < 0 ? 0 : (i0 >= N ? N - 1 : i0);
+			const int b = (i0 + 1) < 0 ? 0 : ((i0 + 1) >= N ? N - 1 : (i0 + 1));
+			return grid[a] * (1.0f - f) + grid[b] * f;
+		};
+		(void)vTex;
+		return one(uTex);
+	};
+	float maxNewErr = 0.0f, maxOldErr = 0.0f;
+	for (int k = 0; k <= 200; ++k) {
+		const float u = static_cast<float>(k) / 200.0f;
+		const float uNew = bilinear(vp2core::lut_logical_uv_to_texture_uv(u, static_cast<float>(N)), u);
+		const float uOld = bilinear(u, u);
+		const float en = std::fabs(uNew - u), eo = std::fabs(uOld - u);
+		if (en > maxNewErr) maxNewErr = en;
+		if (eo > maxOldErr) maxOldErr = eo;
+	}
+	std::printf("lut identity max err: unshifted=%.7f stretch-offset=%.7f\n", maxOldErr, maxNewErr);
+	check(maxNewErr < 1e-6f, "stretch/offset identity LUT exact");
+	check(maxOldErr > 1e-3f, "unshifted LUT bias demonstrably present");
 	std::printf(failures == 0 ? "ALL_CORE_TESTS_PASSED\n" : "CORE_TESTS_FAILED count=%d\n", failures);
 	return failures == 0 ? 0 : 1;
 }

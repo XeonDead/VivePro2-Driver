@@ -1,4 +1,11 @@
 #pragma once
+// SPDX-License-Identifier: BSL-1.0 (Monado-derived rolling-scanout ATW blend formula)
+// Monado copyright notices for derived concepts/formulas:
+// Copyright 2021-2022, Collabora Ltd. (distortion.comp — (1-s)*begin + s*end blend)
+// Copyright 2019-2026, Collabora, Ltd. (comp_renderer.c — begin/end scanout pose horizons)
+// Copyright 2024-2026, NVIDIA CORPORATION. (comp_renderer.c)
+// Copyright 2020-2021, Collabora, Ltd. and Copyright 2025, Beyley Cardellio (vive_common.c scanout ratio)
+// Full Boost Software License 1.0 text: LICENSES/BSL-1.0.txt in repository root.
 // Platform-independent rolling-scanout ATW constant-buffer packing (Monado-style
 // homogeneous blend between scanout-begin and scanout-end ATW matrices).
 // Pure C++17: no Windows, D3D, or OpenVR headers.

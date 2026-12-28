@@ -3,6 +3,15 @@
 // interface method signatures match natively (no Rust macro / transmute vtable layer).
 // Vendor D2D slots for hidden display manager/open/present are verified against this machine's
 // amdlvr64.dll (same sequence as native/diagnostics/amdlvr-panel-probe/probe.cpp).
+//
+// Monado-derived portions below (SPDX-License-Identifier: BSL-1.0; full text in LICENSES/BSL-1.0.txt):
+// - Rolling scanout two-pose homogeneous blend and begin/end horizons (PSLensAtw / AtwUv, V2 worker)
+//   from Monado distortion.comp, comp_renderer.c, and vive_common.c scanout ratio:
+//   Copyright 2021-2022, Collabora Ltd.; Copyright 2019-2026, Collabora, Ltd.;
+//   Copyright 2024-2026, NVIDIA CORPORATION.; Copyright 2025, Beyley Cardellio.
+// - Lens LUT texel-center sampling map LutUv (PSLens / PSLensAtw) from Monado distortion.comp
+//   position_to_uv and render_distortion.c grid layout:
+//   Copyright 2021-2022, Collabora Ltd. and Copyright 2019-2026, Collabora, Ltd.
 
 #include <windows.h>
 #include <timeapi.h>
@@ -159,9 +168,18 @@ float4 PSLayer(VSOut i) : SV_TARGET {
 	return gSrc.Sample(gSamp, uv);
 }
 
+float2 LutUv(float2 uv) {
+	uint lutW, lutH;
+	gLut.GetDimensions(lutW, lutH);
+	float dx = (float)lutW;
+	float dy = (float)lutH;
+	return float2(uv.x * ((dx - 1.0) / dx) + (0.5 / dx), uv.y * ((dy - 1.0) / dy) + (0.5 / dy));
+}
+
 float4 PSLens(VSOut i) : SV_TARGET {
-	float2 gUv = gLut.Sample(gSamp, i.uv).xy;
-	float4 rbUv = gLutCa.Sample(gSamp, i.uv);
+	float2 lutUv = LutUv(i.uv);
+	float2 gUv = gLut.Sample(gSamp, lutUv).xy;
+	float4 rbUv = gLutCa.Sample(gSamp, lutUv);
 	float r = gSrc.Sample(gSamp, rbUv.xy).r;
 	float g = gSrc.Sample(gSamp, gUv).g;
 	float b = gSrc.Sample(gSamp, rbUv.zw).b;
@@ -203,8 +221,9 @@ float2 AtwUv(float2 eyeUv, float scanS) {
 
 float4 PSLensAtw(VSOut i) : SV_TARGET {
 	float scanS = clamp(i.uv.y, 0.0, 1.0);
-	float2 gUv = AtwUv(gLut.Sample(gSamp, i.uv).xy, scanS);
-	float4 rbUv = gLutCa.Sample(gSamp, i.uv);
+	float2 lutUv = LutUv(i.uv);
+	float2 gUv = AtwUv(gLut.Sample(gSamp, lutUv).xy, scanS);
+	float4 rbUv = gLutCa.Sample(gSamp, lutUv);
 	float r = gSrc.Sample(gSamp, AtwUv(rbUv.xy, scanS)).r;
 	float g = gSrc.Sample(gSamp, gUv).g;
 	float b = gSrc.Sample(gSamp, AtwUv(rbUv.zw, scanS)).b;
@@ -2721,7 +2740,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		std::lock_guard<std::mutex> lk(st.mutex);
 		st.lensEnabled = (lensEnabled != 0);
 	}
-	log_msg(1, "lvr009c build-tag layered-v2-scanout-atw-1");
+	log_msg(1, "lvr009c build-tag layered-v2-scanout-atw-2");
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 	static std::atomic<bool> s_hintPublisherStarted{false};
