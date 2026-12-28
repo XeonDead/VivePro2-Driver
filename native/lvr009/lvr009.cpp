@@ -69,6 +69,7 @@ std::atomic<int> g_htcVsyncEnabled{1};
 std::atomic<int> g_pipelineV2Enabled{1};
 std::atomic<double> g_vsyncToPhotonsCfgSec{0.0004};
 std::atomic<double> g_photonsToVblankCfgSec{0.007924};
+std::atomic<double> g_v2SyncTimeoutMs{1.0};
 std::atomic<double> g_lastVsFenceQpc{0.0};
 std::atomic<double> g_lastCompQpcSec{0.0};
 std::atomic<double> g_v2DrawPhaseSec{0.0035};
@@ -292,6 +293,7 @@ struct PresentWorker {
 	void* display = nullptr;
 	ALVRSurface* surfaces[4] = {nullptr, nullptr, nullptr, nullptr};
 	ALVRFence* fences[4] = {nullptr, nullptr, nullptr, nullptr};
+	ALVRFence* v2PresentFences[4] = {nullptr, nullptr, nullptr, nullptr};
 	std::mutex mtx;
 	std::condition_variable cv;
 	int slotState[4] = {0, 0, 0, 0}; // 0=free, 1=queued, 2=in-flight, 3=drawing, 4=held
@@ -1526,6 +1528,18 @@ bool ensure_liquidvr_locked(State& st) {
 	ALVRFence* presentFence = nullptr;
 	ALVR_RESULT pfr = deviceEx->CreateFence(&presentFence);
 	log_msg(1, "lvr009c dedicated CreateFence presentFence ret=%d fence=%p", (int)pfr, (void*)presentFence);
+	ALVRFence* v2PresentFences[4] = {nullptr, nullptr, nullptr, nullptr};
+	for (int i = 0; i < 4; ++i) {
+		ALVRFence* pf = nullptr;
+		const ALVR_RESULT r = deviceEx->CreateFence(&pf);
+		if (r == ALVR_OK && pf) {
+			v2PresentFences[i] = pf;
+		} else {
+			log_msg(2, "lvr009c CreateFence v2PresentFence %d failed ret=%d fence=%p", i, (int)r, (void*)pf);
+		}
+	}
+	log_msg(1, "lvr009c v2 slot present fences=%p,%p,%p,%p", (void*)v2PresentFences[0], (void*)v2PresentFences[1],
+		(void*)v2PresentFences[2], (void*)v2PresentFences[3]);
 	HANDLE vsEv = nullptr;
 	int vsEvOk = 0;
 	if (g_htcVsyncEnabled.load()) {
@@ -1556,6 +1570,7 @@ bool ensure_liquidvr_locked(State& st) {
 	for (int i = 0; i < 4; ++i) {
 		w->surfaces[i] = surfaces[i];
 		w->fences[i] = fences[i];
+		w->v2PresentFences[i] = v2PresentFences[i];
 		st.lvr.surfaces[i] = surfaces[i];
 		st.lvr.rtvs[i] = rtvs[i];
 		st.lvr.fences[i] = fences[i];
@@ -1708,8 +1723,10 @@ int64_t qpc_ticks_now() {
 
 class AlvrPanelBackend final : public vp2core::IPanelBackend {
 public:
-	AlvrPanelBackend(void* display, ALVRFence* presentFence, ALVRSurface* const* surfaces, HANDLE vsyncEvent, int64_t qpcFreq)
-		: display_(display), presentFence_(presentFence), surfaces_(surfaces), vsyncEvent_(vsyncEvent), qpcFreq_(qpcFreq) {}
+	AlvrPanelBackend(void* display, ALVRFence* const* slotFences, ALVRSurface* const* surfaces, HANDLE vsyncEvent, int64_t qpcFreq)
+		: display_(display), surfaces_(surfaces), vsyncEvent_(vsyncEvent), qpcFreq_(qpcFreq) {
+		for (int i = 0; i < 4; ++i) slotFences_[i] = slotFences ? slotFences[i] : nullptr;
+	}
 
 	void* vsync_wait_handle() const override { return vsyncEvent_; }
 
@@ -1753,24 +1770,27 @@ public:
 
 	vp2core::PresentOutcome present_surface(uint32_t surfaceIndex) override {
 		vp2core::PresentOutcome out;
-		ALVRFence* pf = presentFence_ ? presentFence_ : nullptr;
+		if (surfaceIndex >= 4) return out;
+		ALVRFence* pf = slotFences_[surfaceIndex];
 		const auto t0 = std::chrono::steady_clock::now();
-		const int pr = vcall<int32_t>(display_, 15, surfaces_[surfaceIndex], kPresentModeVsync, pf ? pf : presentFence_);
+		const int pr = vcall<int32_t>(display_, 15, surfaces_[surfaceIndex], kPresentModeVsync, pf);
 		const auto t1 = std::chrono::steady_clock::now();
 		out.presentRet = pr;
 		out.presentCallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		out.fenceOk = true;
-		if (pr == ALVR_OK && pf) hasPending_ = true;
+		if (pr == ALVR_OK && pf) slotPending_[surfaceIndex] = true;
 		return out;
 	}
 
-	vp2core::PresentOutcome wait_last_present() override {
+	vp2core::PresentOutcome wait_surface_ready(uint32_t surfaceIndex) override {
 		vp2core::PresentOutcome out;
-		if (!hasPending_ || !presentFence_) return out;
+		if (surfaceIndex >= 4) return out;
+		ALVRFence* pf = slotFences_[surfaceIndex];
+		if (!slotPending_[surfaceIndex] || !pf) return out;
 		const auto t0 = std::chrono::steady_clock::now();
-		ALVR_RESULT pw = presentFence_->Wait(2000);
+		ALVR_RESULT pw = pf->Wait(2000);
 		const auto t1 = std::chrono::steady_clock::now();
-		hasPending_ = false;
+		slotPending_[surfaceIndex] = false;
 		out.presentFenceWaitMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		out.fenceOk = (pw == ALVR_OK);
 		return out;
@@ -1778,13 +1798,13 @@ public:
 
 private:
 	void* display_;
-	ALVRFence* presentFence_;
+	ALVRFence* slotFences_[4] = {nullptr, nullptr, nullptr, nullptr};
 	ALVRSurface* const* surfaces_;
 	HANDLE vsyncEvent_;
 	int64_t qpcFreq_;
 	int rawLogCount_ = 0;
 	bool calibrated_ = false;
-	bool hasPending_ = false;
+	bool slotPending_[4] = {false, false, false, false};
 	int chosenField_ = -1;
 };
 
@@ -1799,32 +1819,27 @@ void present_worker_v2_loop(PresentWorker* w) {
 	tcfg.qpcFreq = freq;
 
 	vp2core::TimingRouter router(tcfg);
-	AlvrPanelBackend backend(w->display, w->presentFence, w->surfaces, w->vsyncEvent, freq);
+	AlvrPanelBackend backend(w->display, w->v2PresentFences, w->surfaces, w->vsyncEvent, freq);
 	log_msg(1, "lvr009c v2 layered worker started periodMs=%.4f vsyncToPhotonsMs=%.3f atwScanoutMs=%.3f", tcfg.periodSec * 1000.0, tcfg.vsyncToPhotonsSec * 1000.0,
 		g_atwScanoutSpanMs.load(std::memory_order_relaxed));
 
 	int64_t lastHwQpc = 0;
 	uint64_t lastPresentedSceneVer = ~0ULL;
 	double lastStatQpc = pose_qpc_sec();
-	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0, statScanDropped = 0;
+	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0, statScanDropped = 0, statMissedTicks = 0;
 	double sumPredMs = 0.0, sumDrawCpuMs = 0.0, sumPresentMs = 0.0, sumFenceMs = 0.0;
 	double sumAtwAng = 0.0, maxAtwAng = 0.0, maxAtwUvPx = 0.0, sumCompAgeMs = 0.0, maxCompAgeMs = 0.0, sumScanSpanMs = 0.0;
-	double minTickDtMs = 1e9, maxTickDtMs = 0.0;
+	double minTickDtMs = 1e9, maxTickDtMs = 0.0, maxFenceWaitMs = 0.0;
 	double prevWakeQpc = 0.0;
 
 	for (;;) {
 		DWORD wrEv = WaitForSingleObject(w->vsyncEvent, 50);
-		const vp2core::PresentOutcome fw = backend.wait_last_present();
-		{
-			std::lock_guard<std::mutex> wlk(w->mtx);
-			w->winVsyncMs += fw.presentFenceWaitMs;
-			if (!fw.fenceOk) w->winVsyncErr++;
-		}
 		const int64_t wakeQpc = qpc_ticks_now();
 		if (prevWakeQpc > 0) {
 			const double dtMs = (double)(wakeQpc - prevWakeQpc) * 1000.0 / (double)freq;
 			if (dtMs < minTickDtMs) minTickDtMs = dtMs;
 			if (dtMs > maxTickDtMs) maxTickDtMs = dtMs;
+			if (dtMs > tcfg.periodSec * 1500.0) ++statMissedTicks;
 		}
 		prevWakeQpc = (double)wakeQpc;
 
@@ -1870,6 +1885,13 @@ void present_worker_v2_loop(PresentWorker* w) {
 		}
 
 		const uint32_t drawSlot = static_cast<uint32_t>((tick.seq - 1) & 3ULL);
+		const vp2core::PresentOutcome fw = backend.wait_surface_ready(drawSlot);
+		{
+			std::lock_guard<std::mutex> wlk(w->mtx);
+			w->winVsyncMs += fw.presentFenceWaitMs;
+			if (!fw.fenceOk) w->winVsyncErr++;
+		}
+		if (fw.presentFenceWaitMs > maxFenceWaitMs) maxFenceWaitMs = fw.presentFenceWaitMs;
 		double drawCpuMs = 0.0;
 		bool didAtw = false, drawAtw = false;
 		float localMatF[2][20] = {};
@@ -2030,16 +2052,16 @@ void present_worker_v2_loop(PresentWorker* w) {
 			const double atwOnPct = 100.0 * statAtwOn / statTicks;
 			const double atwAngAvg = statAtwOn ? sumAtwAng / statAtwOn : 0.0;
 			const double compAgeAvg = sumCompAgeMs > 0.0 ? sumCompAgeMs / statTicks : 0.0;
-			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f fenceWaitMs=%.3f newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
+			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f fenceWaitMs=%.3f fenceWaitMaxMs=%.3f missedTicks=%u newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
 				statTicks, hz, minTickDtMs, maxTickDtMs, sumPredMs / statTicks, sumDrawCpuMs / statTicks,
-				sumPresentMs / statTicks, sumFenceMs / statTicks, 100.0 * statNewScene / statTicks,
+				sumPresentMs / statTicks, sumFenceMs / statTicks, maxFenceWaitMs, (unsigned)statMissedTicks, 100.0 * statNewScene / statTicks,
 				100.0 * statHwVs / statTicks, statTimeouts, (unsigned)w->winPresentErr,
 				atwOnPct, atwAngAvg, maxAtwAng, maxAtwUvPx, compAgeAvg, maxCompAgeMs,
 				(statTicks && statAtwOn) ? sumScanSpanMs / statAtwOn : 0.0, (unsigned)statScanDropped);
-			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0; statScanDropped = 0;
+			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0; statScanDropped = 0; statMissedTicks = 0;
 			sumPredMs = sumDrawCpuMs = sumPresentMs = sumFenceMs = 0.0;
 			sumAtwAng = 0.0; maxAtwAng = 0.0; maxAtwUvPx = 0.0; sumCompAgeMs = 0.0; maxCompAgeMs = 0.0; sumScanSpanMs = 0.0;
-			minTickDtMs = 1e9; maxTickDtMs = 0.0;
+			minTickDtMs = 1e9; maxTickDtMs = 0.0; maxFenceWaitMs = 0.0;
 			lastStatQpc = nowS;
 		}
 	}
@@ -2405,7 +2427,9 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		}
 		if (it != st.syncCache.end() && it->second.mutex) {
 			const bool v2Pipe = (st.lvr.worker && st.lvr.worker->pipelineV2);
-			HRESULT hr = it->second.mutex->AcquireSync(0, v2Pipe ? 1 : 10);
+			const double syncMs = std::max(0.0, std::min(20.0, g_v2SyncTimeoutMs.load(std::memory_order_relaxed)));
+			const DWORD syncTimeout = v2Pipe ? static_cast<DWORD>(std::llround(syncMs)) : 10;
+			HRESULT hr = it->second.mutex->AcquireSync(0, syncTimeout);
 			st.lastSyncHr = static_cast<uint32_t>(hr);
 			if (hr == S_OK) {
 				syncLocked = true;
@@ -2759,6 +2783,12 @@ __declspec(dllexport) void __cdecl lvr009_set_v2_draw_phase_ms(float phaseMs) {
 	g_v2DrawPhaseSec.store(static_cast<double>(s) * 0.001);
 }
 
+__declspec(dllexport) void __cdecl lvr009_set_sync_timeout_ms(float ms) {
+	const float clamped = std::isfinite(ms) ? std::max(0.0f, std::min(20.0f, ms)) : 1.0f;
+	g_v2SyncTimeoutMs.store(static_cast<double>(clamped), std::memory_order_relaxed);
+	if (g_logFn) log_msg(1, "lvr009c liquidvr009SyncTimeoutMs set to %.3f", static_cast<double>(clamped));
+}
+
 __declspec(dllexport) void __cdecl lvr009_set_photon_timing(float vsyncToPhotonsSec, float photonsToVblankSec) {
 	g_vsyncToPhotonsCfgSec.store(vsyncToPhotonsSec);
 	g_photonsToVblankCfgSec.store(photonsToVblankSec);
@@ -2786,6 +2816,7 @@ __declspec(dllexport) void* __cdecl lvr009_create(
 		st.lensEnabled = (lensEnabled != 0);
 	}
 	log_msg(1, "lvr009c build-tag layered-v2-scanout-atw-2");
+	log_msg(1, "lvr009c liquidvr009SyncTimeoutMs active=%.3f", g_v2SyncTimeoutMs.load(std::memory_order_relaxed));
 	log_msg(1, "lvr009c lvr009_create called this=%p (static singleton) tid=%lu lens=%d",
 		(void*)&g_component(), GetCurrentThreadId(), lensEnabled);
 	static std::atomic<bool> s_hintPublisherStarted{false};

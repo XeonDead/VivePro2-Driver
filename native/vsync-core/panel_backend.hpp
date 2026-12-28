@@ -21,12 +21,12 @@ public:
 	// Best-effort last hardware vblank QPC tick timestamp from GPU/driver stats.
 	// Returns false when unavailable so router can use vsync event wake QPC.
 	virtual bool last_hardware_vsync_qpc(int64_t& outQpcTicks) = 0;
-	// Issue vsync present without blocking on its fence; pair with wait_last_present()
-	// before the next present_surface call so at most one present is in flight.
+	// Issue vsync present using the fence belonging to surfaceIndex without blocking on it.
+	// Pair with wait_surface_ready(surfaceIndex) before reusing that surface (ring of 4), so
+	// presents can overlap and one slow present does not gate the next tick.
 	virtual PresentOutcome present_surface(uint32_t surfaceIndex) = 0;
-	// Wait for completion of the fence from the previous present_surface call.
-	// Call right after vsync_event wake, before drawing the next frame.
-	virtual PresentOutcome wait_last_present() = 0;
+	// Wait for completion of the previous present fence for surfaceIndex, if any.
+	virtual PresentOutcome wait_surface_ready(uint32_t surfaceIndex) = 0;
 };
 
 } // namespace vp2core

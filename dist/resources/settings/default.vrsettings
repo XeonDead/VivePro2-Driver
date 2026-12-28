@@ -18,6 +18,7 @@
 		"liquidvr009RealVsync": true,
 		"liquidvr009Atw": 1.0,
 		"liquidvr009AtwScanoutMs": -1.0,
+		"liquidvr009SyncTimeoutMs": 1.0,
 		"liquidvr009HpDevice": true,
 		"liquidvr009HtcVsync": true,
 		"liquidvr009PipelineV2": true,

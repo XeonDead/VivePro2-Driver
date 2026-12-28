@@ -1,10 +1,12 @@
 // Elevated Windows service helper for Vive Pro 2 driver on Windows.
 // Applies and verifies GPU scheduling priority class REALTIME (5) and CPU
 // HIGH_PRIORITY_CLASS on SteamVR's vrserver.exe and vrcompositor.exe (the host of
-// lvr009). Also reads lvr009's active-game hint from Global\VP2GamePrioHintV1 and
-// boosts the hinted scene game process to GPU priority 4 (High, below compositor 5)
-// and CPU HIGH_PRIORITY_CLASS, restoring its original priorities when the hint
-// clears, changes, or goes stale.
+// lvr009), and at least GPU priority 4 (High) + CPU HIGH_PRIORITY_CLASS on all
+// VR-related processes (vr*.exe, SteamVR*.exe, steamtours.exe); anything already
+// at priority 5 keeps 5 (never downgraded). Also reads lvr009's active-game hint
+// from Global\VP2GamePrioHintV1 and boosts the hinted scene game process to GPU
+// priority 4 (High, below compositor 5; preserving 5) and CPU HIGH_PRIORITY_CLASS,
+// restoring its original priorities when the hint clears, changes, or goes stale.
 // Designed after HTC's ViveAgentService -> ViveVRCompositorHelper chain, with a
 // local log of verified values and a single seqlock shared-memory hint input.
 
@@ -30,8 +32,10 @@ constexpr wchar_t kServiceDisplay[] = L"Vive Pro 2 Priority Helper";
 constexpr wchar_t kLogDir[] = L"C:\\ProgramData\\VivePro2-Driver";
 constexpr wchar_t kLogPath[] = L"C:\\ProgramData\\VivePro2-Driver\\prio-helper.log";
 constexpr DWORD kGpuPrioRealtime = 5;
+constexpr DWORD kGpuPrioHigh = 4;
 constexpr DWORD kCpuPrioHigh = HIGH_PRIORITY_CLASS;
-constexpr DWORD kGameGpuPrio = 4; // High, one step below compositor's Realtime (5)
+constexpr DWORD kCpuPrioRealtime = REALTIME_PRIORITY_CLASS;
+constexpr DWORD kGameGpuPrio = kGpuPrioHigh; // High, one step below compositor's Realtime (5)
 constexpr DWORD kGameCpuPrio = HIGH_PRIORITY_CLASS;
 constexpr unsigned long long kMaxLogBytes = 4ull * 1024ull * 1024ull;
 
@@ -140,6 +144,22 @@ bool is_excluded_game_basename(const wchar_t* name) {
 	};
 	for (const wchar_t* x : kExcluded) {
 		if (_wcsicmp(name, x) == 0) return true;
+	}
+	return false;
+}
+
+bool is_vr_process_target(const wchar_t* name, DWORD* outGpuTarget) {
+	if (!name || !name[0]) return false;
+	const size_t len = wcslen(name);
+	if (len < 4 || _wcsicmp(name + len - 4, L".exe") != 0) return false;
+	if (_wcsicmp(name, L"vrserver.exe") == 0 || _wcsicmp(name, L"vrcompositor.exe") == 0) {
+		if (outGpuTarget) *outGpuTarget = kGpuPrioRealtime;
+		return true;
+	}
+	if (_wcsnicmp(name, L"vr", 2) == 0 || _wcsnicmp(name, L"steamvr", 7) == 0 ||
+		_wcsicmp(name, L"steamtours.exe") == 0) {
+		if (outGpuTarget) *outGpuTarget = kGpuPrioHigh;
+		return true;
 	}
 	return false;
 }
@@ -301,20 +321,22 @@ void update_game_boost(std::map<DWORD, ProcState>& tracked) {
 		DWORD gpuBefore = 0xffffffffu;
 		if (g_getGpuPrio) g_getGpuPrio(hTarget, &gpuBefore);
 		DWORD cpuBefore = GetPriorityClass(hTarget);
-		if (gpuBefore != kGameGpuPrio || cpuBefore != kGameCpuPrio) {
-			if (g_setGpuPrio) g_setGpuPrio(hTarget, kGameGpuPrio);
-			SetPriorityClass(hTarget, kGameCpuPrio);
+		DWORD gpuWant = (gpuBefore == kGpuPrioRealtime) ? kGpuPrioRealtime : kGameGpuPrio;
+		DWORD cpuWant = (cpuBefore == kCpuPrioRealtime) ? kCpuPrioRealtime : kGameCpuPrio;
+		if (gpuBefore != gpuWant || cpuBefore != cpuWant) {
+			if (g_setGpuPrio && gpuBefore != gpuWant) g_setGpuPrio(hTarget, gpuWant);
+			if (cpuBefore != cpuWant) SetPriorityClass(hTarget, cpuWant);
 		}
 		DWORD gpuAfter = 0xffffffffu;
 		long gpuGetA = g_getGpuPrio ? g_getGpuPrio(hTarget, &gpuAfter) : -1;
 		DWORD cpuAfter = GetPriorityClass(hTarget);
-		if (!ps.gameBoosted || gpuBefore != kGameGpuPrio || cpuBefore != kGameCpuPrio
-			|| gpuAfter != kGameGpuPrio || cpuAfter != kGameCpuPrio) {
+		if (!ps.gameBoosted || gpuBefore != gpuWant || cpuBefore != cpuWant
+			|| gpuAfter != gpuWant || cpuAfter != cpuWant) {
 			log_line(L"game boost pid=%lu before=0x%lx(after=0x%lx getNt=0x%08lx) cpu=0x%lx->0x%lx boostOk=%d",
 				static_cast<unsigned long>(targetPid), static_cast<unsigned long>(gpuBefore), static_cast<unsigned long>(gpuAfter),
 				static_cast<unsigned long>(gpuGetA), static_cast<unsigned long>(cpuBefore),
 				static_cast<unsigned long>(cpuAfter),
-				(gpuAfter == kGameGpuPrio && cpuAfter == kGameCpuPrio) ? 1 : 0);
+				(gpuAfter == gpuWant && cpuAfter == cpuWant) ? 1 : 0);
 		}
 		ps.gameBoosted = true;
 		ps.gameFailLogged = false;
@@ -347,7 +369,7 @@ bool same_time(const FILETIME& a, const FILETIME& b) {
 	return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
 }
 
-void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tracked) {
+void process_one(const wchar_t* name, DWORD pid, DWORD gpuTarget, std::map<DWORD, ProcState>& tracked) {
 	HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
 		FALSE, pid);
 	if (!hProc) {
@@ -372,24 +394,33 @@ void process_one(const wchar_t* name, DWORD pid, std::map<DWORD, ProcState>& tra
 	DWORD gpuBefore = 0xffffffffu;
 	long gpuGet0 = -1, gpuSet = -1, gpuGet1 = -1;
 	if (g_getGpuPrio) gpuGet0 = g_getGpuPrio(hProc, &gpuBefore);
+	const bool gpuReadable = (gpuGet0 == 0);
+	DWORD gpuWant = gpuTarget;
+	if (gpuReadable && gpuBefore == kGpuPrioRealtime) gpuWant = kGpuPrioRealtime;
 
 	DWORD cpuBefore = GetPriorityClass(hProc);
-	if (gpuBefore != kGpuPrioRealtime || cpuBefore != kCpuPrioHigh) {
-		if (g_setGpuPrio) gpuSet = g_setGpuPrio(hProc, kGpuPrioRealtime);
-		SetPriorityClass(hProc, kCpuPrioHigh);
+	DWORD cpuWant = (cpuBefore == kCpuPrioRealtime) ? kCpuPrioRealtime : kCpuPrioHigh;
+	if (gpuReadable && gpuBefore != gpuWant) {
+		if (g_setGpuPrio) gpuSet = g_setGpuPrio(hProc, gpuWant);
+	}
+	if (cpuBefore != cpuWant) {
+		SetPriorityClass(hProc, cpuWant);
 	}
 
 	DWORD gpuAfter = 0xffffffffu;
 	if (g_getGpuPrio) gpuGet1 = g_getGpuPrio(hProc, &gpuAfter);
 	DWORD cpuAfter = GetPriorityClass(hProc);
+	const bool gpuBeforeOk = !gpuReadable || gpuBefore == gpuWant;
+	const bool gpuAfterOk = !gpuReadable || gpuAfter == gpuWant;
+	const bool cpuBeforeOk = cpuBefore == cpuWant;
+	const bool cpuAfterOk = cpuAfter == cpuWant;
 
-	if (!ps.appliedLogged || gpuBefore != kGpuPrioRealtime || cpuBefore != kCpuPrioHigh
-		|| gpuAfter != kGpuPrioRealtime || cpuAfter != kCpuPrioHigh) {
-		log_line(L"%ls pid=%lu gpuPrio before=0x%lx setNt=0x%08lx after=0x%lx (getNt=0x%08lx) cpuClass before=0x%lx after=0x%lx",
-			name, pid, static_cast<unsigned long>(gpuBefore), static_cast<unsigned long>(gpuSet),
+	if (!ps.appliedLogged || !gpuBeforeOk || !gpuAfterOk || !cpuBeforeOk || !cpuAfterOk) {
+		log_line(L"%ls pid=%lu targetGpu=0x%lx gpuPrio before=0x%lx setNt=0x%08lx after=0x%lx (getNt=0x%08lx) cpuClass before=0x%lx after=0x%lx",
+			name, pid, static_cast<unsigned long>(gpuWant), static_cast<unsigned long>(gpuBefore), static_cast<unsigned long>(gpuSet),
 			static_cast<unsigned long>(gpuAfter), static_cast<unsigned long>(gpuGet1),
 			static_cast<unsigned long>(cpuBefore), static_cast<unsigned long>(cpuAfter));
-		if (gpuAfter == kGpuPrioRealtime && cpuAfter == kCpuPrioHigh) ps.appliedLogged = true;
+		if (gpuAfterOk && cpuAfterOk) ps.appliedLogged = true;
 	}
 
 	CloseHandle(hProc);
@@ -403,12 +434,12 @@ void run_pass(std::map<DWORD, ProcState>& tracked) {
 	if (Process32FirstW(snap, &pe)) {
 		do {
 			const wchar_t* nm = pe.szExeFile;
-			bool isTarget = _wcsicmp(nm, L"vrserver.exe") == 0 || _wcsicmp(nm, L"vrcompositor.exe") == 0;
-			if (isTarget) {
-				wchar_t label[64];
+			DWORD gpuTarget = 0;
+			if (is_vr_process_target(nm, &gpuTarget)) {
+				wchar_t label[128];
 				wcscpy_s(label, nm);
 				for (wchar_t* p = label; *p; ++p) *p = static_cast<wchar_t>(towlower(*p));
-				process_one(label, pe.th32ProcessID, tracked);
+				process_one(label, pe.th32ProcessID, gpuTarget, tracked);
 			}
 		} while (Process32NextW(snap, &pe));
 	}
@@ -662,6 +693,24 @@ int wmain(int argc, wchar_t** argv) {
 				else ok = false;
 			}
 			printf("self-test exclude-name cases passed=%d/%d\n", exclPass, exclTotal);
+
+			struct VrCase { const wchar_t* name; bool expected; DWORD expectedGpu; };
+			const VrCase vrCases[] = {
+				{L"vrserver.exe", true, kGpuPrioRealtime}, {L"vrcompositor.exe", true, kGpuPrioRealtime},
+				{L"vrmonitor.exe", true, kGpuPrioHigh}, {L"vrclient_x64.exe", true, kGpuPrioHigh},
+				{L"VRwebhelper.exe", true, kGpuPrioHigh}, {L"SteamVR_Room_Setup.exe", true, kGpuPrioHigh},
+				{L"steamtours.exe", true, kGpuPrioHigh}, {L"steam.exe", false, 0},
+				{L"Pistol Whip.exe", false, 0}, {L"flashlight.exe", false, 0},
+			};
+			int vrPass = 0, vrTotal = 0;
+			for (const auto& c : vrCases) {
+				DWORD target = 0;
+				bool got = is_vr_process_target(c.name, &target);
+				++vrTotal;
+				if (got == c.expected && (!got || target == c.expectedGpu)) ++vrPass;
+				else ok = false;
+			}
+			printf("self-test vr-process target cases passed=%d/%d\n", vrPass, vrTotal);
 
 			bool p1 = path_is_under_dir_ci(L"C:\\Windows\\System32\\foo.exe", L"C:\\Windows");
 			bool p2 = path_is_under_dir_ci(L"C:\\Games\\Game.exe", L"C:\\Windows");
