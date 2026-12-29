@@ -1778,21 +1778,6 @@ public:
 		out.presentRet = pr;
 		out.presentCallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		out.fenceOk = true;
-		if (pr == ALVR_OK && pf) slotPending_[surfaceIndex] = true;
-		return out;
-	}
-
-	vp2core::PresentOutcome wait_surface_ready(uint32_t surfaceIndex) override {
-		vp2core::PresentOutcome out;
-		if (surfaceIndex >= 4) return out;
-		ALVRFence* pf = slotFences_[surfaceIndex];
-		if (!slotPending_[surfaceIndex] || !pf) return out;
-		const auto t0 = std::chrono::steady_clock::now();
-		ALVR_RESULT pw = pf->Wait(2000);
-		const auto t1 = std::chrono::steady_clock::now();
-		slotPending_[surfaceIndex] = false;
-		out.presentFenceWaitMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-		out.fenceOk = (pw == ALVR_OK);
 		return out;
 	}
 
@@ -1804,7 +1789,6 @@ private:
 	int64_t qpcFreq_;
 	int rawLogCount_ = 0;
 	bool calibrated_ = false;
-	bool slotPending_[4] = {false, false, false, false};
 	int chosenField_ = -1;
 };
 
@@ -1827,9 +1811,9 @@ void present_worker_v2_loop(PresentWorker* w) {
 	uint64_t lastPresentedSceneVer = ~0ULL;
 	double lastStatQpc = pose_qpc_sec();
 	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0, statScanDropped = 0, statMissedTicks = 0;
-	double sumPredMs = 0.0, sumDrawCpuMs = 0.0, sumPresentMs = 0.0, sumFenceMs = 0.0;
+	double sumPredMs = 0.0, sumDrawCpuMs = 0.0, sumPresentMs = 0.0;
 	double sumAtwAng = 0.0, maxAtwAng = 0.0, maxAtwUvPx = 0.0, sumCompAgeMs = 0.0, maxCompAgeMs = 0.0, sumScanSpanMs = 0.0;
-	double minTickDtMs = 1e9, maxTickDtMs = 0.0, maxFenceWaitMs = 0.0;
+	double minTickDtMs = 1e9, maxTickDtMs = 0.0;
 	double prevWakeQpc = 0.0;
 
 	for (;;) {
@@ -1885,13 +1869,6 @@ void present_worker_v2_loop(PresentWorker* w) {
 		}
 
 		const uint32_t drawSlot = static_cast<uint32_t>((tick.seq - 1) & 3ULL);
-		const vp2core::PresentOutcome fw = backend.wait_surface_ready(drawSlot);
-		{
-			std::lock_guard<std::mutex> wlk(w->mtx);
-			w->winVsyncMs += fw.presentFenceWaitMs;
-			if (!fw.fenceOk) w->winVsyncErr++;
-		}
-		if (fw.presentFenceWaitMs > maxFenceWaitMs) maxFenceWaitMs = fw.presentFenceWaitMs;
 		double drawCpuMs = 0.0;
 		bool didAtw = false, drawAtw = false;
 		float localMatF[2][20] = {};
@@ -2043,7 +2020,6 @@ void present_worker_v2_loop(PresentWorker* w) {
 		sumPredMs += predSecD * 1000.0;
 		sumDrawCpuMs += drawCpuMs;
 		sumPresentMs += po.presentCallMs;
-		sumFenceMs += fw.presentFenceWaitMs;
 
 		if (statTicks >= 250) {
 			const double nowS = pose_qpc_sec();
@@ -2052,16 +2028,16 @@ void present_worker_v2_loop(PresentWorker* w) {
 			const double atwOnPct = 100.0 * statAtwOn / statTicks;
 			const double atwAngAvg = statAtwOn ? sumAtwAng / statAtwOn : 0.0;
 			const double compAgeAvg = sumCompAgeMs > 0.0 ? sumCompAgeMs / statTicks : 0.0;
-			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f fenceWaitMs=%.3f fenceWaitMaxMs=%.3f missedTicks=%u newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
+			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f missedTicks=%u newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
 				statTicks, hz, minTickDtMs, maxTickDtMs, sumPredMs / statTicks, sumDrawCpuMs / statTicks,
-				sumPresentMs / statTicks, sumFenceMs / statTicks, maxFenceWaitMs, (unsigned)statMissedTicks, 100.0 * statNewScene / statTicks,
+				sumPresentMs / statTicks, (unsigned)statMissedTicks, 100.0 * statNewScene / statTicks,
 				100.0 * statHwVs / statTicks, statTimeouts, (unsigned)w->winPresentErr,
 				atwOnPct, atwAngAvg, maxAtwAng, maxAtwUvPx, compAgeAvg, maxCompAgeMs,
 				(statTicks && statAtwOn) ? sumScanSpanMs / statAtwOn : 0.0, (unsigned)statScanDropped);
 			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0; statScanDropped = 0; statMissedTicks = 0;
-			sumPredMs = sumDrawCpuMs = sumPresentMs = sumFenceMs = 0.0;
+			sumPredMs = sumDrawCpuMs = sumPresentMs = 0.0;
 			sumAtwAng = 0.0; maxAtwAng = 0.0; maxAtwUvPx = 0.0; sumCompAgeMs = 0.0; maxCompAgeMs = 0.0; sumScanSpanMs = 0.0;
-			minTickDtMs = 1e9; maxTickDtMs = 0.0; maxFenceWaitMs = 0.0;
+			minTickDtMs = 1e9; maxTickDtMs = 0.0;
 			lastStatQpc = nowS;
 		}
 	}
