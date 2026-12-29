@@ -1091,7 +1091,11 @@ bool compute_atw_matrices_for_target(const float refPose[2][12], const float ref
 			cold4[r * 4 + c] = (r < 3) ? refPose[e][r * 4 + c] : ((r == 3 && c == 3) ? 1.0f : 0.0f);
 			cnew4[r * 4 + c] = (r < 3) ? curMat[r * 4 + c] : ((c == 3) ? 1.0f : 0.0f);
 		}
-		const bool angleOk = std::isfinite(angleDeg) && angleDeg <= 15.0f;
+		// Only reject wildly invalid poses (startup spikes / bad data). A real app-frame
+		// gap plus fast head motion easily exceeds the old 15 degree limit; disabling ATW
+		// on some ring surfaces while others stay warped makes the display jump between
+		// the old render pose and the current pose.
+		const bool angleOk = std::isfinite(angleDeg) && angleDeg <= 90.0f;
 		mat4_identity(invP);
 		if (mat4_inverse(P, invP) && mat4_inverse(cold4, invCold) && poseValid && angleOk) {
 			mat4_mul(invCold, cnew4, Mvd);
@@ -1810,7 +1814,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 	int64_t lastHwQpc = 0;
 	uint64_t lastPresentedSceneVer = ~0ULL;
 	double lastStatQpc = pose_qpc_sec();
-	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0, statScanDropped = 0, statMissedTicks = 0;
+	uint32_t statTicks = 0, statNewScene = 0, statTimeouts = 0, statHwVs = 0, statAtwOn = 0, statAtwSkipped = 0, statScanDropped = 0, statMissedTicks = 0;
 	double sumPredMs = 0.0, sumDrawCpuMs = 0.0, sumPresentMs = 0.0;
 	double sumAtwAng = 0.0, maxAtwAng = 0.0, maxAtwUvPx = 0.0, sumCompAgeMs = 0.0, maxCompAgeMs = 0.0, sumScanSpanMs = 0.0;
 	double minTickDtMs = 1e9, maxTickDtMs = 0.0;
@@ -1880,6 +1884,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 			float angleDeg = 0.0f;
 			const bool wantAtw = st.hasSceneComposite && g_atwParam > 0.0f && g_poseFn != nullptr;
 			const bool doAtw = wantAtw && compute_atw_matrices_for_target(st.lastLayerPose, st.lastLayerProj, curMat, pv != 0, g_atwParam, localMatF, angleDeg);
+			if (wantAtw && !doAtw) ++statAtwSkipped;
 			drawAtw = doAtw;
 			didAtw = doAtw;
 			const double compAgeMs = (static_cast<double>(qBeforePose) / static_cast<double>(freq) - g_lastCompQpcSec.load(std::memory_order_relaxed)) * 1000.0;
@@ -2028,13 +2033,13 @@ void present_worker_v2_loop(PresentWorker* w) {
 			const double atwOnPct = 100.0 * statAtwOn / statTicks;
 			const double atwAngAvg = statAtwOn ? sumAtwAng / statAtwOn : 0.0;
 			const double compAgeAvg = sumCompAgeMs > 0.0 ? sumCompAgeMs / statTicks : 0.0;
-			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f missedTicks=%u newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
+			log_msg(1, "lvr009c v2-tick n=%u rateHz=%.2f dtMs[%.3f,%.3f] predMsAvg=%.3f drawCpuMs=%.3f presentMs=%.3f missedTicks=%u newScenePct=%.1f hwVsPct=%.1f timeouts=%u lvrErr=%u atwOnPct=%.1f atwSkipped=%u atwAngAvgDeg=%.3f atwAngMaxDeg=%.3f atwUvMaxPx=%.2f compAgeMsAvg=%.3f compAgeMsMax=%.3f atwScanMsAvg=%.3f scanOff=%u",
 				statTicks, hz, minTickDtMs, maxTickDtMs, sumPredMs / statTicks, sumDrawCpuMs / statTicks,
 				sumPresentMs / statTicks, (unsigned)statMissedTicks, 100.0 * statNewScene / statTicks,
 				100.0 * statHwVs / statTicks, statTimeouts, (unsigned)w->winPresentErr,
-				atwOnPct, atwAngAvg, maxAtwAng, maxAtwUvPx, compAgeAvg, maxCompAgeMs,
+				atwOnPct, (unsigned)statAtwSkipped, atwAngAvg, maxAtwAng, maxAtwUvPx, compAgeAvg, maxCompAgeMs,
 				(statTicks && statAtwOn) ? sumScanSpanMs / statAtwOn : 0.0, (unsigned)statScanDropped);
-			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0; statScanDropped = 0; statMissedTicks = 0;
+			statTicks = 0; statNewScene = 0; statTimeouts = 0; statHwVs = 0; statAtwOn = 0; statAtwSkipped = 0; statScanDropped = 0; statMissedTicks = 0;
 			sumPredMs = sumDrawCpuMs = sumPresentMs = 0.0;
 			sumAtwAng = 0.0; maxAtwAng = 0.0; maxAtwUvPx = 0.0; sumCompAgeMs = 0.0; maxCompAgeMs = 0.0; sumScanSpanMs = 0.0;
 			minTickDtMs = 1e9; maxTickDtMs = 0.0;
