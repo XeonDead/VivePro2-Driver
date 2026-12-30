@@ -67,6 +67,7 @@ std::atomic<double> g_atwScanoutSpanMs{0.0};
 std::atomic<int> g_hpDeviceEnabled{1};
 std::atomic<int> g_htcVsyncEnabled{1};
 std::atomic<int> g_pipelineV2Enabled{1};
+std::atomic<int> g_appPacingEnabled{1};
 std::atomic<double> g_vsyncToPhotonsCfgSec{0.0004};
 std::atomic<double> g_photonsToVblankCfgSec{0.007924};
 std::atomic<double> g_v2SyncTimeoutMs{1.0};
@@ -296,6 +297,8 @@ struct PresentWorker {
 	ALVRFence* v2PresentFences[4] = {nullptr, nullptr, nullptr, nullptr};
 	std::mutex mtx;
 	std::condition_variable cv;
+	HANDLE appPaceEvent = nullptr;
+	std::atomic<uint64_t> appPaceSeq{0};
 	int slotState[4] = {0, 0, 0, 0}; // 0=free, 1=queued, 2=in-flight, 3=drawing, 4=held
 	uint64_t slotSeq[4] = {0, 0, 0, 0};
 	double slotTargetQpc[4] = {0.0, 0.0, 0.0, 0.0};
@@ -458,8 +461,10 @@ struct State {
 	uint64_t winSyncOk = 0;
 	uint64_t winSyncTimeout = 0;
 	uint64_t winSyncOtherHr = 0;
+	uint64_t winSyncSkips = 0;
 	uint64_t winReleaseErr = 0;
 	uint64_t winThrottledFrames = 0;
+	uint64_t winPaceTimeouts = 0;
 	uint64_t lastSyncHr = 0;
 	uint32_t lastSampleIndexCount[2] = {0, 0};
 };
@@ -1588,6 +1593,9 @@ bool ensure_liquidvr_locked(State& st) {
 
 	w->pipelineV2 = g_pipelineV2Enabled.load() ? 1 : 0;
 	log_msg(1, "lvr009c pipelineV2 active=%d", w->pipelineV2);
+	w->appPaceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	log_msg(1, "lvr009c app pacing requested=%d event=%p (V2 PostPresent waits for next vsync tick)",
+		g_appPacingEnabled.load(std::memory_order_relaxed), (void*)w->appPaceEvent);
 	std::thread(present_worker_main, w).detach();
 	log_msg(1, "lvr009c created 4 presentable surfaces async-present-thread started htcVsync=%d", w->htcVsync);
 	st.lvr_ready.store(true);
@@ -1848,6 +1856,10 @@ void present_worker_v2_loop(PresentWorker* w) {
 			? router.host_vsync_offset_seconds(tick, nowForHost) : 0.0;
 		if (g_vsyncFn) g_vsyncFn(hostOff);
 		g_lastVsFenceQpc.store(static_cast<double>(tick.vsyncQpc) / static_cast<double>(freq), std::memory_order_relaxed);
+		if (wrEv == WAIT_OBJECT_0) {
+			w->appPaceSeq.fetch_add(1, std::memory_order_release);
+			if (w->appPaceEvent) SetEvent(w->appPaceEvent);
+		}
 
 		if (wrEv == WAIT_OBJECT_0) {			const double phSec = std::max(0.0, std::min(0.004, g_v2DrawPhaseSec.load(std::memory_order_relaxed)));
 			const int64_t phaseTicks = static_cast<int64_t>(std::llround(phSec * static_cast<double>(freq)));
@@ -2428,7 +2440,17 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 	bool atwScanActive = false;
 	float atwEndF[2][20] = {};
 	if (st.lvr.worker && st.lvr.worker->pipelineV2) {
-		layerCount = v2_composite_on_render_thread(st);
+		// Never sample the compositor's shared layer textures without the sync
+		// texture acquired: a timeout or other acquire failure means SteamVR may
+		// still be writing them. Drop this frame's layers and keep the previous
+		// composite; the V2 worker keeps presenting and ATW-warping it.
+		const bool syncUsable = (syncTexture == 0) || syncLocked;
+		if (syncUsable) {
+			layerCount = v2_composite_on_render_thread(st);
+		} else {
+			st.queues.clear();
+			st.winSyncSkips++;
+		}
 	} else if (st.lvr_ready.load() && st.ctx) {
 		if (g_atwParam != 0.0f && g_poseFn != nullptr && !st.queues.empty()) {
 			const double nowQpc = pose_qpc_sec();
@@ -2639,14 +2661,14 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			st.lvr.worker->ftPendQueries = 0;
 		}
 		const double wn = wDone ? static_cast<double>(wDone) : 1.0;
-		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu superseded=%llu throttled=%llu wDone=%llu wAlvrPres=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d rePresents=%llu ftMis=%llu ftDrop=%llu ftPend=%llu atwN=%llu atwAngleDeg=%.3f atwMaxDeg=%.3f atwPosMm=%.2f atwVelDps=%.2f atwPredMs=%.2f",
+		log_msg(1, "lvr009c window %u presents: this=%p tid=%lu layers/frame=%.2f (>1 layers %u, emptyPresents %u), Present cpu ms avg=%.3f max=%.3f Post cpu ms avg=%.3f max=%.3f, lvrPresentErr=%llu fenceErr=%llu slotSkips=%llu superseded=%llu throttled=%llu paceTimeouts=%llu wDone=%llu wAlvrPres=%llu wRendMs=%.3f wVsyncMs=%.3f wRendErr=%llu wPresErr=%llu wVsyncErr=%llu syncOk=%llu syncTimeout=%llu syncOther=%llu syncSkips=%llu (lastHr=0x%x) releaseErr=%llu, totalCalls[create=%llu submit=%llu present=%llu post=%llu getNext=%llu timing=%llu] sets=%zu lens=%d rePresents=%llu ftMis=%llu ftDrop=%llu ftPend=%llu atwN=%llu atwAngleDeg=%.3f atwMaxDeg=%.3f atwPosMm=%.2f atwVelDps=%.2f atwPredMs=%.2f",
 			st.winPresents, (void*)this, GetCurrentThreadId(),
 			static_cast<double>(st.winLayersSum) / n, st.winMultiLayerFrames, st.winZeroLayerPresents,
 			st.winPresentCpuMs / n, st.winPresentMaxMs, st.winPostCpuMs / n, st.winPostMaxMs,
-			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)wSuperseded, (unsigned long long)st.winThrottledFrames,
+			(unsigned long long)st.winLvrPresentErr, (unsigned long long)st.winFenceErr, (unsigned long long)st.winSlotSkips, (unsigned long long)wSuperseded, (unsigned long long)st.winThrottledFrames, (unsigned long long)st.winPaceTimeouts,
 			(unsigned long long)wDone, (unsigned long long)wAlvrPres, wRMs / wn, wVMs / wn, (unsigned long long)wRErr, (unsigned long long)wPErr, (unsigned long long)wVErr,
 			(unsigned long long)st.winSyncOk, (unsigned long long)st.winSyncTimeout,
-			(unsigned long long)st.winSyncOtherHr, st.lastSyncHr, (unsigned long long)st.winReleaseErr,
+			(unsigned long long)st.winSyncOtherHr, (unsigned long long)st.winSyncSkips, st.lastSyncHr, (unsigned long long)st.winReleaseErr,
 			(unsigned long long)st.createCalls, (unsigned long long)st.submitCalls, (unsigned long long)st.presentCalls,
 			(unsigned long long)st.postCalls, (unsigned long long)st.getNextCalls, (unsigned long long)st.timingCalls,
 			st.sets.size(), (int)(st.lensEnabled && st.lutSrv[0] != nullptr),
@@ -2668,8 +2690,10 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		st.winSyncOk = 0;
 		st.winSyncTimeout = 0;
 		st.winSyncOtherHr = 0;
+		st.winSyncSkips = 0;
 		st.winReleaseErr = 0;
 		st.winThrottledFrames = 0;
+		st.winPaceTimeouts = 0;
 		st.winAtwN = 0;
 		st.winAtwAngleSum = 0.0;
 		st.winAtwAngleMax = 0.0;
@@ -2681,10 +2705,41 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 
 void SelfDirectMode::PostPresent(const Throttling_t* pThrottling) {
 	State& st = g_state();
-	std::lock_guard<std::mutex> lk(st.mutex);
-	st.postCalls++;
-	if (pThrottling && pThrottling->nFramesToThrottle > 0) {
-		st.winThrottledFrames++;
+	PresentWorker* w = nullptr;
+	uint32_t extraTicks = 0;
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.postCalls++;
+		if (pThrottling && pThrottling->nFramesToThrottle > 0) {
+			st.winThrottledFrames++;
+			// Per-app throttle UI: hold this frame for additional ticks.
+			extraTicks = std::min<uint32_t>(pThrottling->nFramesToThrottle, 7u);
+		}
+		if (st.lvr_ready.load()) w = st.lvr.worker;
+	}
+	// Let apps that fit one frame period stay at the panel rate; an app that
+	// overruns a period waits for the next vsync tick and naturally stabilizes
+	// at an integer sub-rate (60, 40, ...), like Monado's app-period pacing.
+	// The V2 worker remains free-running and keeps ATW-warping the held frame.
+	// Never wait while holding st.mutex: Present and the V2 worker need it.
+	if (!w || !w->pipelineV2 || !w->appPaceEvent || !g_appPacingEnabled.load(std::memory_order_relaxed)) return;
+	const auto t0 = std::chrono::steady_clock::now();
+	const uint64_t startSeq = w->appPaceSeq.load(std::memory_order_acquire);
+	const uint64_t targetSeq = startSeq + 1 + static_cast<uint64_t>(extraTicks);
+	bool reached = false;
+	for (;;) {
+		if (w->appPaceSeq.load(std::memory_order_acquire) >= targetSeq) {
+			reached = true;
+			break;
+		}
+		if (WaitForSingleObject(w->appPaceEvent, 50) != WAIT_OBJECT_0) break;
+	}
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	{
+		std::lock_guard<std::mutex> lk(st.mutex);
+		st.winPostCpuMs += ms;
+		if (ms > st.winPostMaxMs) st.winPostMaxMs = ms;
+		if (!reached) st.winPaceTimeouts++;
 	}
 }
 
@@ -2757,6 +2812,11 @@ __declspec(dllexport) void __cdecl lvr009_set_htc_vsync(int enabled) {
 
 __declspec(dllexport) void __cdecl lvr009_set_pipeline_v2(int enabled) {
 	g_pipelineV2Enabled.store(enabled);
+}
+
+__declspec(dllexport) void __cdecl lvr009_set_app_pacing(int enabled) {
+	g_appPacingEnabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
+	if (g_logFn) log_msg(1, "lvr009c liquidvr009AppPacing set to %d", enabled ? 1 : 0);
 }
 
 __declspec(dllexport) void __cdecl lvr009_set_v2_draw_phase_ms(float phaseMs) {

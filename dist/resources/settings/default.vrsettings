@@ -22,6 +22,7 @@
 		"liquidvr009HpDevice": true,
 		"liquidvr009HtcVsync": true,
 		"liquidvr009PipelineV2": true,
-		"liquidvr009V2PhaseMs": 3.5
+		"liquidvr009V2PhaseMs": 3.5,
+		"liquidvr009AppPacing": true
 	}
 }

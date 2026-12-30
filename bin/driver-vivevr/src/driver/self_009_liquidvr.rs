@@ -44,6 +44,7 @@ const V2_PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank
 const V2_DRAW_PHASE_MS: Setting<f32> = setting!("vivepro2", "liquidvr009V2PhaseMs");
 const ATW_SCANOUT_SPAN_MS: Setting<f32> = setting!("vivepro2", "liquidvr009AtwScanoutMs");
 const SYNC_TIMEOUT_MS: Setting<f32> = setting!("vivepro2", "liquidvr009SyncTimeoutMs");
+const APP_PACING: Setting<bool> = setting!("vivepro2", "liquidvr009AppPacing");
 type VsyncCallback = extern "C" fn(f64);
 type Lvr009SetVsyncCbFn = unsafe extern "C" fn(VsyncCallback);
 
@@ -73,6 +74,7 @@ type Lvr009SetPhotonTimingFn = unsafe extern "C" fn(f32, f32);
 type Lvr009SetV2DrawPhaseMsFn = unsafe extern "C" fn(f32);
 type Lvr009SetAtwScanoutSpanMsFn = unsafe extern "C" fn(f32);
 type Lvr009SetSyncTimeoutMsFn = unsafe extern "C" fn(f32);
+type Lvr009SetAppPacingFn = unsafe extern "C" fn(i32);
 
 static POSE_HOST: OnceLock<&'static VtableRef<IVRServerDriverHostVtable>> = OnceLock::new();
 
@@ -327,6 +329,13 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 			info!("lvr009 liquidvr009SyncTimeoutMs={sync_ms} passed to lvr009");
 		} else {
 			warn!("lvr009 missing optional export lvr009_set_sync_timeout_ms; V2 sync acquire keeps previous timeout");
+		}
+		let app_pacing = APP_PACING.get_or(true);
+		if let Ok(set_pace) = lib.get::<Lvr009SetAppPacingFn>(b"lvr009_set_app_pacing") {
+			set_pace(app_pacing as i32);
+			info!("lvr009 liquidvr009AppPacing={app_pacing} passed to lvr009");
+		} else if app_pacing {
+			warn!("lvr009 missing optional export lvr009_set_app_pacing; V2 PostPresent remains non-blocking");
 		}
 		if AUTO_BRIGHTNESS.get() {
 			if let Ok(set_lum_cb) = lib.get::<Lvr009SetLumCbFn>(b"lvr009_set_luminance_callback") {
