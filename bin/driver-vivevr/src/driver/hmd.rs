@@ -316,6 +316,22 @@ fn set_hmd_properties(container: PropertyContainerHandle_t, mode: Mode) {
 			PropertyValue::Float(v),
 		));
 	}
+	let (playback_id, recording_id) =
+		crate::driver::hmd_audio::default_audio_device_ids();
+	if let Some(id) = playback_id {
+		info!("setting audio playback endpoint: {id}");
+		props.push(Property::new(
+			ETrackedDeviceProperty::Prop_Audio_DefaultPlaybackDeviceId_String,
+			PropertyValue::string(&id),
+		));
+	}
+	if let Some(id) = recording_id {
+		info!("setting audio recording endpoint: {id}");
+		props.push(Property::new(
+			ETrackedDeviceProperty::Prop_Audio_DefaultRecordingDeviceId_String,
+			PropertyValue::string(&id),
+		));
+	}
 	if DIRECT_MODE_BACKEND
 		.get()
 		.eq_ignore_ascii_case("liquidvr009")

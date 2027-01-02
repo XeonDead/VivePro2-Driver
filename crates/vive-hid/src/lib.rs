@@ -434,7 +434,10 @@ impl ViveDevice {
 	pub fn set_sound_boost(&self, enabled: bool) -> Result<(), Error> {
 		let mut data = [0u8; 56];
 		data[0] = 8;
-		data[4] = (!enabled) as u8;
+		// HTC driver_vive_lh 1.0.7.6 ExecuteAudioEnableSoundBoost writes the
+		// command byte at payload[0] and the disable flag at payload[8]
+		// (feature report 0x2978, report bytes 4 and 12 respectively).
+		data[8] = (!enabled) as u8;
 		self.write_feature(0x04, 0x2978, &data)
 	}
 	pub fn toggle_noise_canceling(&self, enabled: bool) -> Result<(), Error> {

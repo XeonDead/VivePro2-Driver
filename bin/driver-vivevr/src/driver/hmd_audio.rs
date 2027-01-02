@@ -6,6 +6,12 @@ mod platform;
 mod platform;
 
 pub use platform::HmdAudioKeys;
+#[cfg(windows)]
+pub use platform::default_audio_device_ids;
+#[cfg(not(windows))]
+pub fn default_audio_device_ids() -> (Option<String>, Option<String>) {
+	(None, None)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HmdAudioSettings {

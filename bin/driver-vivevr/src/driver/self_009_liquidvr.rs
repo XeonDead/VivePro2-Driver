@@ -39,7 +39,7 @@ const ATW_PARAM: Setting<f32> = setting!("vivepro2", "liquidvr009Atw");
 const HP_DEVICE: Setting<bool> = setting!("vivepro2", "liquidvr009HpDevice");
 const HTC_VSYNC: Setting<bool> = setting!("vivepro2", "liquidvr009HtcVsync");
 const PIPELINE_V2: Setting<bool> = setting!("vivepro2", "liquidvr009PipelineV2");
-const V2_VSYNC_TO_PHOTONS: Setting<f32> = setting!("vivepro2", "vsyncToPhotons");
+const V2_HORIZON_OFFSET_MS: Setting<f32> = setting!("vivepro2", "liquidvr009HorizonOffsetMs");
 const V2_PHOTONS_TO_VBLANK: Setting<f32> = setting!("vivepro2", "photonsToVblank");
 const V2_DRAW_PHASE_MS: Setting<f32> = setting!("vivepro2", "liquidvr009V2PhaseMs");
 const ATW_SCANOUT_SPAN_MS: Setting<f32> = setting!("vivepro2", "liquidvr009AtwScanoutMs");
@@ -288,13 +288,23 @@ pub fn create_ptr(lens: Option<Arc<HtcLens>>, lens_inverse: bool, mode: Mode) ->
 				"lvr009 missing optional export lvr009_set_pipeline_v2; pipelineV2 toggle ignored"
 			);
 		}
-		let raw_v2p = V2_VSYNC_TO_PHOTONS.get();
-		let v2p = if raw_v2p >= 0.0 { raw_v2p } else { 0.0004 };
+		// V2 horizon is independent of HMD prop 2001 (vivepro2.vsyncToPhotons):
+		// 2001 drives SteamVR's timing, while this offsets the lvr009 pose target
+		// relative to the photon latch. Default 0.4 ms preserves prior behavior.
+		let raw_horizon_ms = V2_HORIZON_OFFSET_MS.get_or(0.4);
+		let horizon_ms = if raw_horizon_ms.is_finite() {
+			raw_horizon_ms.clamp(-5.0, 20.0)
+		} else {
+			0.4
+		};
+		let v2p = horizon_ms * 0.001;
 		let raw_p2v = V2_PHOTONS_TO_VBLANK.get();
 		let p2v = if raw_p2v >= 0.0 { raw_p2v } else { 0.007924 };
 		if let Ok(set_pt) = lib.get::<Lvr009SetPhotonTimingFn>(b"lvr009_set_photon_timing") {
 			set_pt(v2p, p2v);
-			info!("lvr009 photon timing passed vsyncToPhotons={v2p:.6} photonsToVblank={p2v:.6}");
+			info!(
+				"lvr009 V2 horizon offset passed horizonOffsetMs={horizon_ms:.3} (vivepro2.vsyncToPhotons stays independent for prop 2001) photonsToVblank={p2v:.6}"
+			);
 		}
 		let raw_phase = V2_DRAW_PHASE_MS.get();
 		let phase_ms = if raw_phase > 0.0 { raw_phase } else { 3.5 };

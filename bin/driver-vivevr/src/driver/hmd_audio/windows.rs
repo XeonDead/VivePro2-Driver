@@ -14,7 +14,7 @@ use windows::{
 			DEVICE_STATE_ACTIVE,
 		},
 		System::Com::{
-			CoCreateInstance, CoInitializeEx, CoUninitialize,
+			CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 			StructuredStorage::{PropVariantClear, PROPVARIANT},
 			CLSCTX_ALL, COINIT_APARTMENTTHREADED, STGM_READ,
 		},
@@ -72,15 +72,63 @@ fn endpoint(
 	flow: EDataFlow,
 ) -> Result<Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>> {
 	unsafe {
+		if let Some(device) = find_vive_device(enumerator, flow)? {
+			return Ok(Some(win(device.Activate(CLSCTX_ALL, None))?));
+		}
+	}
+	Ok(None)
+}
+
+fn find_vive_device(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Option<IMMDevice>> {
+	unsafe {
 		let devices = win(enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE))?;
 		for index in 0..win(devices.GetCount())? {
 			let device = win(devices.Item(index))?;
 			if is_vive(&friendly_name(&device)?) {
-				return Ok(Some(win(device.Activate(CLSCTX_ALL, None))?));
+				return Ok(Some(device));
 			}
 		}
 	}
 	Ok(None)
+}
+
+fn endpoint_id(device: &IMMDevice) -> Result<String> {
+	unsafe {
+		let id = win(device.GetId())?;
+		let text = id.to_string().map_err(|error| std::io::Error::other(error));
+		CoTaskMemFree(Some(id.0.cast()));
+		Ok(text?)
+	}
+}
+
+/// Returns OpenVR-format WASAPI endpoint IDs for the headset's playback and capture
+/// endpoints. The driver publishes these as properties 2300/2301 so SteamVR routes
+/// audio to the headset automatically (matching HTC's driver_viveVR behaviour).
+pub fn default_audio_device_ids() -> (Option<String>, Option<String>) {
+	unsafe {
+		if win(CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()).is_err() {
+			return (None, None);
+		}
+		let _com = ComGuard;
+		let result = (|| -> Result<(Option<String>, Option<String>)> {
+			let enumerator: IMMDeviceEnumerator =
+				win(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL))?;
+			let playback = find_vive_device(&enumerator, eRender)?
+				.map(|device| endpoint_id(&device))
+				.transpose()?;
+			let capture = find_vive_device(&enumerator, eCapture)?
+				.map(|device| endpoint_id(&device))
+				.transpose()?;
+			Ok((playback, capture))
+		})();
+		match result {
+			Ok(ids) => ids,
+			Err(error) => {
+				warn!("failed to enumerate HMD audio endpoint IDs: {error}");
+				(None, None)
+			}
+		}
+	}
 }
 
 impl HmdAudio {

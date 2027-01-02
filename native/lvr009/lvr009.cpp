@@ -234,6 +234,19 @@ float4 PSLensAtw(VSOut i) : SV_TARGET {
 	return float4(r, g, b, 1.0);
 }
 
+// Overlay/chaperone pass: lens-distort the overlay in panel space but do NOT
+// apply the scene's 6DOF ATW, so head-locked UI does not move with scene warp.
+float4 PSLensOverlay(VSOut i) : SV_TARGET {
+	float2 lutUv = LutUv(i.uv);
+	float2 gUv = gLut.Sample(gSamp, lutUv).xy;
+	float4 rbUv = gLutCa.Sample(gSamp, lutUv);
+	float4 gs = gSrc.Sample(gSamp, gUv);
+	float4 rs = gSrc.Sample(gSamp, rbUv.xy);
+	float4 bs = gSrc.Sample(gSamp, rbUv.zw);
+	float a = max(gs.a, max(rs.a, bs.a));
+	return float4(rs.r, gs.g, bs.b, a);
+}
+
 float3 SrgbToLinear(float3 c) {
 	float3 lo = c / 12.92;
 	float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
@@ -366,6 +379,7 @@ struct State {
 	ComPtr<ID3D11PixelShader> psLum;
 	ComPtr<ID3D11PixelShader> psAtw;
 	ComPtr<ID3D11PixelShader> psLensAtw;
+	ComPtr<ID3D11PixelShader> psLensOverlay;
 	ComPtr<ID3D11Buffer> atwCb;
 	ComPtr<ID3D11Buffer> lutCb;
 	ComPtr<ID3D11Texture2D> lumTex;
@@ -383,6 +397,12 @@ struct State {
 	ComPtr<ID3D11Texture2D> eyeTex[2];
 	ComPtr<ID3D11RenderTargetView> eyeRtv[2];
 	ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+	// Overlay/system/chaperone layers are composited separately and applied AFTER
+	// scene ATW, so head-locked UI does not inherit scene pose warp.
+	ComPtr<ID3D11Texture2D> overlayTex[2];
+	ComPtr<ID3D11RenderTargetView> overlayRtv[2];
+	ComPtr<ID3D11ShaderResourceView> overlaySrv[2];
+	bool hasOverlayComposite = false;
 	ComPtr<ID3D11Texture2D> atwTex[2];
 	ComPtr<ID3D11RenderTargetView> atwRtv[2];
 	ComPtr<ID3D11ShaderResourceView> atwSrv[2];
@@ -406,6 +426,10 @@ struct State {
 	float lastLayerProj[2][16] = {};
 	std::atomic<uint64_t> sceneVersion{0};
 	bool hasSceneComposite = false;
+	// V2 worker-owned compositing handoff: Present only queues the frame and
+	// transfers the sync keyed mutex; the worker composites at the next tick.
+	bool pendingWorkerComposite = false;
+	ComPtr<IDXGIKeyedMutex> pendingSyncMutex;
 	double lastLumQpcSec = 0.0;
 	bool atwAngleOk[2] = {false, false};
 	double lastSubmitQpcSec = 0.0;
@@ -477,7 +501,7 @@ State& g_state() {
 // Caller must hold st.mutex for all functions below unless explicitly stated.
 
 bool resize_eye_targets(State& st, uint32_t eyeW, uint32_t eyeH) {
-	if (st.eyeTex[0] && st.atwTex[0] && st.eyeW == eyeW && st.eyeH == eyeH) return true;
+	if (st.eyeTex[0] && st.atwTex[0] && st.overlayTex[0] && st.eyeW == eyeW && st.eyeH == eyeH) return true;
 	for (int e = 0; e < 2; ++e) {
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Width = eyeW;
@@ -514,6 +538,20 @@ bool resize_eye_targets(State& st, uint32_t eyeW, uint32_t eyeH) {
 		st.eyeTex[e] = tex;
 		st.eyeRtv[e] = rtv;
 		st.eyeSrv[e] = srv;
+
+		ComPtr<ID3D11Texture2D> otex;
+		ComPtr<ID3D11RenderTargetView> ortv;
+		ComPtr<ID3D11ShaderResourceView> osrv;
+		hr = st.device->CreateTexture2D(&desc, nullptr, &otex);
+		if (SUCCEEDED(hr) && otex) hr = st.device->CreateRenderTargetView(otex.Get(), &rtvDesc, &ortv);
+		if (SUCCEEDED(hr) && otex) hr = st.device->CreateShaderResourceView(otex.Get(), &srvDesc, &osrv);
+		if (FAILED(hr) || !ortv || !osrv) {
+			log_msg(2, "lvr009c overlay RTV/SRV[%d] failed hr=0x%08x", e, (unsigned)hr);
+			return false;
+		}
+		st.overlayTex[e] = otex;
+		st.overlayRtv[e] = ortv;
+		st.overlaySrv[e] = osrv;
 
 		ComPtr<ID3D11Texture2D> atex;
 		ComPtr<ID3D11RenderTargetView> artv;
@@ -656,6 +694,11 @@ bool build_shaders(State& st) {
 	if (SUCCEEDED(hr)) {
 		ComPtr<ID3DBlob> psLensAtwBlob = compile_blob("PSLensAtw", "ps_4_0", err);
 		if (psLensAtwBlob) hr = st.device->CreatePixelShader(psLensAtwBlob->GetBufferPointer(), psLensAtwBlob->GetBufferSize(), nullptr, &st.psLensAtw);
+		else hr = E_FAIL;
+	}
+	if (SUCCEEDED(hr)) {
+		ComPtr<ID3DBlob> psLensOverlayBlob = compile_blob("PSLensOverlay", "ps_4_0", err);
+		if (psLensOverlayBlob) hr = st.device->CreatePixelShader(psLensOverlayBlob->GetBufferPointer(), psLensOverlayBlob->GetBufferSize(), nullptr, &st.psLensOverlay);
 		else hr = E_FAIL;
 	}
 	if (SUCCEEDED(hr)) {
@@ -963,16 +1006,53 @@ void game_prio_hint_publish_loop() {
 	}
 }
 
+bool layer_is_overlay(State& st, const std::array<LayerPerEye, 2>& layer) {
+	uint32_t pid = owner_pid_for_handle(st, layer[0].hTexture);
+	if (!pid) pid = owner_pid_for_handle(st, layer[1].hTexture);
+	return pid != 0 && is_compositor_pid(st, pid);
+}
+
+bool copy_first_scene_layer_pose(State& st,
+	const std::vector<std::array<LayerPerEye, 2>>& layers,
+	float refPose[2][12], float refProj[2][16]) {
+	for (const auto& layer : layers) {
+		if (layer_is_overlay(st, layer)) continue;
+		for (int e = 0; e < 2; ++e) {
+			for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) refPose[e][r * 4 + c] = layer[e].mHmdPose.m[r][c];
+			for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) refProj[e][r * 4 + c] = layer[e].mProjection.m[r][c];
+		}
+		return true;
+	}
+	return false;
+}
+
 size_t render_eye_layers_to_targets(State& st) {
 	auto layers = std::move(st.queues);
 	st.queues.clear();
 	size_t count = layers.size();
+	std::vector<uint8_t> overlay(layers.size(), 0);
+	size_t overlayCount = 0;
+	bool haveSceneLayer = false;
+	for (size_t li = 0; li < layers.size(); ++li) {
+		overlay[li] = layer_is_overlay(st, layers[li]) ? 1 : 0;
+		if (overlay[li]) {
+			overlayCount++;
+		} else if (!haveSceneLayer) {
+			haveSceneLayer = true;
+			for (int e = 0; e < 2; ++e) {
+				for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) st.lastLayerPose[e][r * 4 + c] = layers[li][e].mHmdPose.m[r][c];
+				for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) st.lastLayerProj[e][r * 4 + c] = layers[li][e].mProjection.m[r][c];
+			}
+		}
+	}
+	st.hasOverlayComposite = overlayCount > 0 && st.overlayRtv[0] && st.overlayRtv[1];
 
 	ID3D11DeviceContext* ctx = st.ctx.Get();
 	const uint32_t eyeW = st.eyeW;
 	const uint32_t eyeH = st.eyeH;
 	const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(eyeW), static_cast<float>(eyeH), 0.0f, 1.0f};
 	const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 	ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	ctx->OMSetBlendState(st.blend.Get(), nullptr, 0xffffffffu);
@@ -991,10 +1071,10 @@ size_t render_eye_layers_to_targets(State& st) {
 		ctx->RSSetViewports(1, &vp);
 		ctx->ClearRenderTargetView(st.eyeRtv[e].Get(), black);
 		ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
-		size_t drawnInEye = 0;
+		size_t drawnSceneInEye = 0;
 		for (size_t li = 0; li < layers.size(); ++li) {
-			const uint32_t lpid = owner_pid_for_handle(st, layers[li][0].hTexture);
-			const bool layerOpaque = (!is_compositor_pid(st, lpid) && drawnInEye == 0);
+			if (overlay[li]) continue;
+			const bool layerOpaque = (drawnSceneInEye == 0);
 			ctx->OMSetBlendState(layerOpaque ? st.blendOpaque.Get() : st.blend.Get(), nullptr, 0xffffffffu);
 			const LayerPerEye& ly = layers[li][e];
 			ComPtr<ID3D11ShaderResourceView> srv = find_layer_srv(st, ly.hTexture);
@@ -1007,12 +1087,53 @@ size_t render_eye_layers_to_targets(State& st) {
 			ID3D11ShaderResourceView* srvs[1] = {srv.Get()};
 			ctx->PSSetShaderResources(0, 1, srvs);
 			ctx->Draw(3, 0);
-			drawnInEye++;
+			drawnSceneInEye++;
+		}
+		if (st.hasOverlayComposite) {
+			ctx->OMSetRenderTargets(1, st.overlayRtv[e].GetAddressOf(), nullptr);
+			ctx->ClearRenderTargetView(st.overlayRtv[e].Get(), transparent);
+			ctx->PSSetShader(st.psLayer.Get(), nullptr, 0);
+			for (size_t li = 0; li < layers.size(); ++li) {
+				if (!overlay[li]) continue;
+				ComPtr<ID3D11ShaderResourceView> srv = find_layer_srv(st, layers[li][e].hTexture);
+				if (!srv) continue;
+				// Overlay target accumulates premultiplied color/alpha from transparent;
+				// draw_overlay_to_panel then blends it over the ATW/lens result.
+				ctx->OMSetBlendState(st.blend.Get(), nullptr, 0xffffffffu);
+				float b[4] = {layers[li][e].bounds.uMin, layers[li][e].bounds.vMin,
+					layers[li][e].bounds.uMax, layers[li][e].bounds.vMax};
+				ctx->UpdateSubresource(st.boundsCb.Get(), 0, nullptr, b, 0, 0);
+				ID3D11ShaderResourceView* srvs[1] = {srv.Get()};
+				ctx->PSSetShaderResources(0, 1, srvs);
+				ctx->Draw(3, 0);
+			}
 		}
 		ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
 		ctx->PSSetShaderResources(0, 2, nullSrvs);
 	}
 	return count;
+}
+
+void draw_overlay_to_panel(State& st, uint32_t halfW, uint32_t fullH) {
+	if (!st.hasOverlayComposite || !st.overlaySrv[0] || !st.overlaySrv[1] || !st.psBlit) return;
+	ID3D11DeviceContext* ctx = st.ctx.Get();
+	const bool useLens = st.lensEnabled && st.lutSrv[0] && st.lutSrv[1] && st.lutCaSrv[0] && st.lutCaSrv[1] && st.lutCb && st.psLensOverlay;
+	ctx->PSSetShader(useLens ? st.psLensOverlay.Get() : st.psBlit.Get(), nullptr, 0);
+	if (useLens) {
+		ID3D11Buffer* lutCbs[1] = {st.lutCb.Get()};
+		ctx->PSSetConstantBuffers(2, 1, lutCbs);
+	}
+	ctx->OMSetBlendState(st.blendPremul.Get(), nullptr, 0xffffffffu);
+	for (int e = 0; e < 2; ++e) {
+		D3D11_VIEWPORT vp{static_cast<float>(e * halfW), 0.0f, static_cast<float>(halfW), static_cast<float>(fullH), 0.0f, 1.0f};
+		ctx->RSSetViewports(1, &vp);
+		ID3D11ShaderResourceView* srvs[3] = {st.overlaySrv[e].Get(), useLens ? st.lutSrv[e].Get() : nullptr, useLens ? st.lutCaSrv[e].Get() : nullptr};
+		ctx->PSSetShaderResources(0, 3, srvs);
+		ctx->Draw(3, 0);
+	}
+	ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+	ctx->PSSetShaderResources(0, 3, nulls);
+	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
 }
 
 
@@ -1136,11 +1257,6 @@ bool compute_atw_matrices_for_target(const float refPose[2][12], const float ref
 size_t v2_composite_on_render_thread(State& st) {
 	size_t lc = 0;
 	if (!st.queues.empty()) {
-		for (int e = 0; e < 2; ++e) {
-			const LayerPerEye& ly = st.queues.front()[e];
-			for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) st.lastLayerPose[e][r * 4 + c] = ly.mHmdPose.m[r][c];
-			for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) st.lastLayerProj[e][r * 4 + c] = ly.mProjection.m[r][c];
-		}
 		lc = render_eye_layers_to_targets(st);
 		if (lc > 0) {
 			st.hasSceneComposite = true;
@@ -1827,6 +1943,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 	double sumAtwAng = 0.0, maxAtwAng = 0.0, maxAtwUvPx = 0.0, sumCompAgeMs = 0.0, maxCompAgeMs = 0.0, sumScanSpanMs = 0.0;
 	double minTickDtMs = 1e9, maxTickDtMs = 0.0;
 	double prevWakeQpc = 0.0;
+	HANDLE phaseTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 
 	for (;;) {
 		DWORD wrEv = WaitForSingleObject(w->vsyncEvent, 50);
@@ -1856,15 +1973,48 @@ void present_worker_v2_loop(PresentWorker* w) {
 			? router.host_vsync_offset_seconds(tick, nowForHost) : 0.0;
 		if (g_vsyncFn) g_vsyncFn(hostOff);
 		g_lastVsFenceQpc.store(static_cast<double>(tick.vsyncQpc) / static_cast<double>(freq), std::memory_order_relaxed);
+
+		// Worker-owned compositing: composite the frame submitted since the last
+		// tick immediately at the vsync edge, queue GPU work, and release the
+		// held sync keyed mutex before letting Present/PostPresent submit again.
+		if (st.pendingWorkerComposite) {
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const size_t lc = render_eye_layers_to_targets(st);
+			run_luminance_pass(st, true);
+			if (lc > 0) {
+				st.hasSceneComposite = true;
+				g_lastCompQpcSec.store(pose_qpc_sec(), std::memory_order_relaxed);
+				st.sceneVersion.fetch_add(1, std::memory_order_relaxed);
+			}
+			st.pendingWorkerComposite = false;
+			if (st.ctx) st.ctx->Flush();
+			if (st.pendingSyncMutex) {
+				const HRESULT rhr = st.pendingSyncMutex->ReleaseSync(0);
+				if (rhr != S_OK) st.winReleaseErr++;
+				st.pendingSyncMutex.Reset();
+			}
+		}
 		if (wrEv == WAIT_OBJECT_0) {
 			w->appPaceSeq.fetch_add(1, std::memory_order_release);
 			if (w->appPaceEvent) SetEvent(w->appPaceEvent);
 		}
 
-		if (wrEv == WAIT_OBJECT_0) {			const double phSec = std::max(0.0, std::min(0.004, g_v2DrawPhaseSec.load(std::memory_order_relaxed)));
+		if (wrEv == WAIT_OBJECT_0) {
+			const double phSec = std::max(0.0, std::min(0.004, g_v2DrawPhaseSec.load(std::memory_order_relaxed)));
 			const int64_t phaseTicks = static_cast<int64_t>(std::llround(phSec * static_cast<double>(freq)));
 			const int64_t drawAtQpc = tick.vsyncQpc + phaseTicks;
-			while (qpc_ticks_now() < drawAtQpc) {
+			for (;;) {
+				const int64_t rem = drawAtQpc - qpc_ticks_now();
+				if (rem <= 0) break;
+				const double remMs = static_cast<double>(rem) * 1000.0 / static_cast<double>(freq);
+				if (phaseTimer && remMs > 0.25) {
+					LARGE_INTEGER due{};
+					due.QuadPart = -static_cast<LONGLONG>((remMs - 0.15) * 10000.0);
+					if (SetWaitableTimer(phaseTimer, &due, 0, nullptr, nullptr, FALSE)) {
+						WaitForSingleObject(phaseTimer, INFINITE);
+						continue;
+					}
+				}
 				YieldProcessor();
 			}
 		}
@@ -2001,6 +2151,7 @@ void present_worker_v2_loop(PresentWorker* w) {
 					ctx->Draw(3, 0);
 				}
 			}
+			draw_overlay_to_panel(st, halfW, fullH);
 			ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
 			ctx->PSSetShaderResources(0, 3, nulls);
 			ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -2063,6 +2214,26 @@ void present_worker_v2_loop(PresentWorker* w) {
 void present_worker_main(PresentWorker* w) {
 	BOOL prioOk = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 	log_msg(1, "lvr009c present worker priority TIME_CRITICAL ok=%d", prioOk ? 1 : 0);
+	State& st = g_state();
+	if (st.device) {
+		IDXGIDevice* dxgiDev = nullptr;
+		if (SUCCEEDED(st.device->QueryInterface(IID_PPV_ARGS(&dxgiDev))) && dxgiDev) {
+			const HRESULT ghr = dxgiDev->SetGPUThreadPriority(7);
+			log_msg(1, "lvr009c present worker GPU thread priority=7 hr=0x%08x", (unsigned)ghr);
+			dxgiDev->Release();
+		}
+	}
+	// HTC's compositor also checks the process GPU scheduling priority class
+	// (D3DKMT class 5 is high); log it for parity diagnostics without changing
+	// the whole vrserver process class.
+	using GetGpuSchedClassFn = LONG(WINAPI*)(HANDLE, DWORD*);
+	if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
+		if (auto fn = reinterpret_cast<GetGpuSchedClassFn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"))) {
+			DWORD cls = 0;
+			const LONG status = fn(GetCurrentProcess(), &cls);
+			log_msg(1, "lvr009c process GPU scheduling priority class=%u status=0x%08x", (unsigned)cls, (unsigned)status);
+		}
+	}
 	if (w->pipelineV2 && w->vsyncEventOk) {
 		present_worker_v2_loop(w);
 		return;
@@ -2364,6 +2535,10 @@ void SelfDirectMode::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
 	{
 		uint32_t cand = owner_pid_for_handle(st, perEye[0].hTexture);
 		if (!cand) cand = owner_pid_for_handle(st, perEye[1].hTexture);
+		// Pre-classify the layer owner off the V2 worker's critical tick path.
+		// is_compositor_pid() caches by PID, so this avoids an OpenProcess()
+		// latency spike when a new menu/overlay process appears.
+		if (cand) (void)is_compositor_pid(st, cand);
 		if (cand && !pid_excluded_from_game_hint(st, cand)) {
 			const uint32_t cur = st.hintCandidatePid.load(std::memory_order_relaxed);
 			if (cur == 0 || cand == cur) {
@@ -2395,8 +2570,12 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		ensure_liquidvr_locked(st);
 	}
 
+	const bool v2Pipe = (st.lvr.worker && st.lvr.worker->pipelineV2);
+	const bool deferComposite = v2Pipe && g_appPacingEnabled.load(std::memory_order_relaxed)
+		&& st.lvr.worker && st.lvr.worker->appPaceEvent && !st.pendingWorkerComposite;
 	// Sync texture keyed mutex handling: AcquireSync(0, 10) with strict S_OK check (after LiquidVR Open).
 	bool syncLocked = false;
+	bool syncAcquired = false;
 	if (syncTexture != 0) {
 		auto it = st.syncCache.find(syncTexture);
 		if (it == st.syncCache.end()) {
@@ -2419,14 +2598,18 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			}
 		}
 		if (it != st.syncCache.end() && it->second.mutex) {
-			const bool v2Pipe = (st.lvr.worker && st.lvr.worker->pipelineV2);
 			const double syncMs = std::max(0.0, std::min(20.0, g_v2SyncTimeoutMs.load(std::memory_order_relaxed)));
 			const DWORD syncTimeout = v2Pipe ? static_cast<DWORD>(std::llround(syncMs)) : 10;
 			HRESULT hr = it->second.mutex->AcquireSync(0, syncTimeout);
 			st.lastSyncHr = static_cast<uint32_t>(hr);
 			if (hr == S_OK) {
-				syncLocked = true;
+				syncAcquired = true;
 				st.winSyncOk++;
+				if (deferComposite) {
+					st.pendingSyncMutex = it->second.mutex;
+				} else {
+					syncLocked = true;
+				}
 			} else if (static_cast<uint32_t>(hr) == 0x102u) {
 				st.winSyncTimeout++;
 			} else {
@@ -2444,9 +2627,14 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 		// texture acquired: a timeout or other acquire failure means SteamVR may
 		// still be writing them. Drop this frame's layers and keep the previous
 		// composite; the V2 worker keeps presenting and ATW-warping it.
-		const bool syncUsable = (syncTexture == 0) || syncLocked;
+		const bool syncUsable = (syncTexture == 0) || syncAcquired;
 		if (syncUsable) {
-			layerCount = v2_composite_on_render_thread(st);
+			if (deferComposite) {
+				st.pendingWorkerComposite = true;
+				layerCount = st.queues.size();
+			} else {
+				layerCount = v2_composite_on_render_thread(st);
+			}
 		} else {
 			st.queues.clear();
 			st.winSyncSkips++;
@@ -2476,13 +2664,9 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			}
 			float refPose[2][12] = {};
 			float refProj[2][16] = {};
-			for (int e = 0; e < 2; ++e) {
-				const LayerPerEye& ly = st.queues.front()[e];
-				for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) refPose[e][r * 4 + c] = ly.mHmdPose.m[r][c];
-				for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) refProj[e][r * 4 + c] = ly.mProjection.m[r][c];
-			}
+			const bool haveRef = copy_first_scene_layer_pose(st, st.queues, refPose, refProj);
 			float eyeAngDeg = 0.0f;
-			const bool atwOk = compute_atw_matrices_for_target(refPose, refProj, curMat, pv != 0, g_atwParam, st.atwMatF, eyeAngDeg);
+			const bool atwOk = haveRef && compute_atw_matrices_for_target(refPose, refProj, curMat, pv != 0, g_atwParam, st.atwMatF, eyeAngDeg);
 			if (atwOk && scanSpanSec > 0.0 && pvEnd != 0) {
 				float angleEndDeg = 0.0f;
 				atwScanActive = compute_atw_matrices_for_target(refPose, refProj, curMatEnd, true, g_atwParam, atwEndF, angleEndDeg);
@@ -2573,6 +2757,7 @@ void SelfDirectMode::Present(vr::SharedTextureHandle_t syncTexture) {
 			}
 			ctx->Draw(3, 0);
 		}
+		draw_overlay_to_panel(st, halfW, fullH);
 		ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
 		ctx->PSSetShaderResources(0, 3, nullSrvs);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr);

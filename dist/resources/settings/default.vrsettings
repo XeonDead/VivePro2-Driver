@@ -23,6 +23,7 @@
 		"liquidvr009HtcVsync": true,
 		"liquidvr009PipelineV2": true,
 		"liquidvr009V2PhaseMs": 3.5,
+		"liquidvr009HorizonOffsetMs": 0.4,
 		"liquidvr009AppPacing": true
 	}
 }
